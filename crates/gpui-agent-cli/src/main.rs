@@ -161,6 +161,9 @@ enum Command {
         name: Option<String>,
         #[arg(long)]
         value: Option<String>,
+        /// Expected editable value with `^` caret and `[`/`]` selection markers.
+        #[arg(long)]
+        view: Option<String>,
         #[arg(long)]
         role: Option<String>,
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
@@ -345,7 +348,7 @@ enum Command {
         #[arg(long, value_name = "FINGERPRINT")]
         expect_fingerprint: Option<u64>,
     },
-    /// Append text to an editable widget.
+    /// Type text into an editable widget, at the end or a chosen caret/selection.
     Type {
         target: String,
         #[arg(required_unless_present = "stdin")]
@@ -357,8 +360,43 @@ enum Command {
         stdin: bool,
         #[arg(long, default_value = "semantic")]
         delivery: DeliveryMode,
+        /// Put the caret at the marker position in the field's current text.
+        #[arg(long)]
+        at: Option<String>,
+        /// Put the caret before this text occurrence.
+        #[arg(long)]
+        before: Option<String>,
+        /// Put the caret after this text occurrence.
+        #[arg(long)]
+        after: Option<String>,
+        /// One-based occurrence for `--before` / `--after`.
+        #[arg(long)]
+        nth: Option<usize>,
+        /// Type at the start of the value.
+        #[arg(long)]
+        start: bool,
+        /// Type at the end of the value (the default).
+        #[arg(long)]
+        end: bool,
+        /// Select all through the widget's edit path, then type over it.
+        #[arg(long)]
+        replace_all: bool,
         /// Refuse with `stale_target`, without typing, unless the target's
         /// fingerprint (`snapshot --fingerprints`) is still this value.
+        #[arg(long, value_name = "FINGERPRINT")]
+        expect_fingerprint: Option<u64>,
+    },
+    /// Select an occurrence of old text in an editable widget, then type new text over it.
+    Replace {
+        target: String,
+        old: String,
+        new: String,
+        /// One-based occurrence when old appears more than once.
+        #[arg(long)]
+        nth: Option<usize>,
+        #[arg(long, default_value = "semantic")]
+        delivery: DeliveryMode,
+        /// Refuse with `stale_target`, without replacing, unless the target's fingerprint is still this value.
         #[arg(long, value_name = "FINGERPRINT")]
         expect_fingerprint: Option<u64>,
     },
@@ -375,7 +413,7 @@ enum Command {
         #[arg(long, value_name = "FINGERPRINT")]
         expect_fingerprint: Option<u64>,
     },
-    /// Send a key (`Enter`, `Backspace`) to a widget. No modifiers (use `keybinding`).
+    /// Send a key (`Enter`, `Backspace`, `Left`, `Home`, …) to a widget. No modifiers (use `keybinding`).
     Key {
         target: String,
         key: String,
@@ -426,6 +464,9 @@ enum Command {
         name: Option<String>,
         #[arg(long)]
         value: Option<String>,
+        /// Expected editable value with `^` caret and `[`/`]` selection markers.
+        #[arg(long)]
+        view: Option<String>,
         #[arg(long)]
         role: Option<String>,
         /// `--checked` or `--checked true|false`. A following `true`/`false` is the value, not a positional.
@@ -937,6 +978,7 @@ fn run() -> Result<()> {
             id,
             name,
             value,
+            view,
             role,
             checked,
             exists,
@@ -950,6 +992,7 @@ fn run() -> Result<()> {
                 target: id,
                 name,
                 value,
+                view,
                 role,
                 checked,
                 exists: Some(if absent { false } else { exists }),
@@ -1157,6 +1200,13 @@ fn run() -> Result<()> {
             text,
             stdin,
             delivery,
+            at,
+            before,
+            after,
+            nth,
+            start,
+            end,
+            replace_all,
             expect_fingerprint,
         } => {
             let text = text_arg(text, stdin)?;
@@ -1165,6 +1215,37 @@ fn run() -> Result<()> {
                 &Op::Type {
                     target,
                     text,
+                    delivery,
+                    expect_fingerprint,
+                    placement: gpui_agent::TypePlacement {
+                        at,
+                        before,
+                        after,
+                        nth,
+                        start,
+                        end,
+                        replace_all,
+                    },
+                },
+                read_back,
+            ))?;
+            finish(&mut client, resp)?;
+        }
+        Command::Replace {
+            target,
+            old,
+            new,
+            nth,
+            delivery,
+            expect_fingerprint,
+        } => {
+            let expect_fingerprint = guard(Some(target.as_str()), expect_fingerprint)?;
+            let resp = call(client.act(
+                &Op::Replace {
+                    target,
+                    old,
+                    new,
+                    nth,
                     delivery,
                     expect_fingerprint,
                 },
@@ -1229,6 +1310,7 @@ fn run() -> Result<()> {
             id,
             name,
             value,
+            view,
             role,
             checked,
             exists,
@@ -1240,6 +1322,7 @@ fn run() -> Result<()> {
                 target: id,
                 name,
                 value,
+                view,
                 role,
                 checked,
                 exists: Some(if absent { false } else { exists }),
@@ -1544,7 +1627,7 @@ mod tests {
                 "the skill omits --{long}"
             );
         }
-        for action in ["click", "type", "set-value", "key", "press"] {
+        for action in ["click", "type", "replace", "set-value", "key", "press"] {
             assert!(
                 flag(cmd.find_subcommand(action).unwrap(), "expect-fingerprint"),
                 "{action}"
@@ -1614,6 +1697,7 @@ mod tests {
             "system",
             "click",
             "type",
+            "replace",
             "set-value",
             "key",
             "keybinding",

@@ -900,6 +900,7 @@ pub fn op_for_decision(
             text: payload.unwrap_or_default().to_owned(),
             delivery,
             expect_fingerprint: None,
+            placement: gpui_agent::TypePlacement::default(),
         }),
         ActionKind::SetValue => gated(Op::SetValue {
             target: target()?,

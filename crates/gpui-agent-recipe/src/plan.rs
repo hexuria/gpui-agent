@@ -315,6 +315,7 @@ fn annotate(op: &Op, registry: &Registry) -> (Option<String>, Vec<Effect>, bool)
         Op::Revision => lookup("revision", registry),
         Op::Click { .. } => lookup("click", registry),
         Op::Type { .. } => lookup("type", registry),
+        Op::Replace { .. } => lookup("replace", registry),
         Op::SetValue { .. } => lookup("set_value", registry),
         Op::Key { .. } => lookup("key", registry),
         Op::Keybinding { binding, .. } => {

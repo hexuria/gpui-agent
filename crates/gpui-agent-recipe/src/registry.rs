@@ -162,11 +162,19 @@ pub fn protocol_registry() -> Registry {
         ),
         protocol(
             "type",
-            "Append text to an editable widget.",
+            "Type text into an editable widget at the end or a chosen caret placement.",
             vec![Effect::Write],
             false,
-            &["type", "append"],
+            &["type", "append", "insert"],
             &["target", "text"],
+        ),
+        protocol(
+            "replace",
+            "Select one occurrence in an editable widget, then type replacement text over it.",
+            vec![Effect::Write],
+            false,
+            &["replace", "substitute"],
+            &["target", "old", "new"],
         ),
         protocol(
             "set_value",

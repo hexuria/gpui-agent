@@ -157,7 +157,15 @@ impl OpSchema {
             if self.arg(req).is_none()
                 && !matches!(
                     req.as_str(),
-                    "target" | "text" | "value" | "key" | "name" | "binding" | "scope"
+                    "target"
+                        | "text"
+                        | "value"
+                        | "key"
+                        | "name"
+                        | "binding"
+                        | "scope"
+                        | "old"
+                        | "new"
                 )
             {
                 return Err(err(

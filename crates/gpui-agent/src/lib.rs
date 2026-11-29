@@ -54,6 +54,8 @@ pub mod security;
 pub mod server;
 /// In-process test-host helpers for SDK E2E.
 pub mod testing;
+/// Caret/selection marker notation and text placement.
+pub mod text_editing;
 /// The semantic UI tree.
 pub mod tree;
 /// Virtual (in-process GPUI event) input planning.
@@ -84,9 +86,10 @@ pub use mailbox::{AgentMailbox, MAX_MAILBOX_DEPTH, MailboxRequest};
 pub use ndjson::{line_is_blank, read_limited_line, read_limited_line_into, write_json_line};
 pub use outline::{Outline, OutlineNode, OutlineOptions, outline};
 pub use protocol::{
-    AssertSpec, DeliveryMode, DeviceInfo, HelloAuth, HelloInfo, KeybindingScope, Op,
-    PROTOCOL_VERSION, PlatformKind, ReadBack, Request, Response, ScreenshotMode, SnapshotFormat,
-    SwipeDirection, SystemAction, UNSUPPORTED_OP, is_unsupported_op, unsupported_op,
+    ASSERT_STATES_FEATURE, AssertSpec, CARET_SELECTION_FEATURE, DeliveryMode, DeviceInfo,
+    HelloAuth, HelloInfo, KeybindingScope, Op, PROTOCOL_VERSION, PlatformKind, ReadBack, Request,
+    Response, ScreenshotMode, SnapshotFormat, SwipeDirection, SystemAction, TEXT_PLACEMENT_FEATURE,
+    UNSUPPORTED_OP, is_unsupported_op, unsupported_op,
 };
 pub use screenshot::{
     SCREENSHOT_BACKEND_SCREENCAPTURE, SCREENSHOT_UNAVAILABLE, TEST_PNG, accept_written_png,
@@ -111,9 +114,12 @@ pub use server::{
     default_addr,
 };
 pub use testing::TestHost;
+pub use text_editing::{
+    MarkerValue, TypePlacement, marker_view, parse_marker_value, resolve_placement,
+};
 pub use tree::{
-    Bounds, IN_VIEWPORT_UNAVAILABLE, SECRET_MARKERS, SECRET_MASK, UiNode, UiTree,
-    in_viewport_unavailable, is_in_viewport_unavailable, role,
+    Bounds, IN_VIEWPORT_UNAVAILABLE, SECRET_MARKERS, SECRET_MASK, SelectionRange, TextEditState,
+    UiNode, UiTree, in_viewport_unavailable, is_in_viewport_unavailable, role,
 };
 pub use virtual_input::{
     AgentCursor, VIRTUAL_UNAVAILABLE, VirtualPointerClick, hit_point, keystroke_token, plan_click,

@@ -630,6 +630,34 @@ pub(crate) fn wait_step(
     }
 }
 
+/// Check the optional marker-notation view predicate.
+fn assert_view(node: &UiNode, spec: &AssertSpec) -> Result<(), String> {
+    let Some(view) = spec.view.as_deref() else {
+        return Ok(());
+    };
+    let expected = crate::text_editing::parse_marker_value(view)
+        .map_err(|err| format!("assert --view: {err}"))?;
+    let actual_view = node
+        .edit
+        .as_ref()
+        .and_then(|edit| edit.view.as_deref())
+        .ok_or_else(|| {
+            format!(
+                "node `{}` view: host does not report caret/selection",
+                spec.target
+            )
+        })?;
+    let actual = crate::text_editing::parse_marker_value(actual_view)
+        .map_err(|err| format!("node `{}` view is invalid: {err}", spec.target))?;
+    if actual != expected {
+        return Err(format!(
+            "node `{}` view: expected {view:?}, got {actual_view:?}",
+            spec.target
+        ));
+    }
+    Ok(())
+}
+
 /// Check `spec` against `tree` (`require_id` for the target, then each
 /// named field).
 ///
@@ -665,6 +693,7 @@ pub fn assert_tree(tree: &UiTree, spec: &AssertSpec) -> Result<(), String> {
                 ));
             }
         }
+        assert_view(node, spec)?;
         if let Some(role) = spec.role.as_deref() {
             if node.role != role {
                 return Err(format!(

@@ -1,0 +1,314 @@
+{
+  "$schema": "../../schemas/recipe.v1.schema.json",
+  "v": 1,
+  "name": "todo-text-editing-virtual",
+  "app": "todo",
+  "params": [],
+  "steps": [
+    {
+      "id": "wait",
+      "op": "wait"
+    },
+    {
+      "id": "seed-this",
+      "op": "set_value",
+      "target": "todo-input",
+      "value": "this is text",
+      "needs": [
+        "wait"
+      ]
+    },
+    {
+      "id": "type-at",
+      "op": "type",
+      "target": "todo-input",
+      "text": "X",
+      "at": "this is ^text",
+      "delivery": "virtual",
+      "needs": [
+        "seed-this"
+      ]
+    },
+    {
+      "id": "assert-at",
+      "op": "assert",
+      "target": "todo-input",
+      "value": "this is Xtext",
+      "view": "this is X^text",
+      "needs": [
+        "type-at"
+      ]
+    },
+    {
+      "id": "seed-banana",
+      "op": "set_value",
+      "target": "todo-input",
+      "value": "banana",
+      "needs": [
+        "assert-at"
+      ]
+    },
+    {
+      "id": "type-after-nth",
+      "op": "type",
+      "target": "todo-input",
+      "text": "X",
+      "after": "a",
+      "nth": 2,
+      "delivery": "virtual",
+      "needs": [
+        "seed-banana"
+      ]
+    },
+    {
+      "id": "type-before-nth",
+      "op": "type",
+      "target": "todo-input",
+      "text": "Y",
+      "before": "n",
+      "nth": 2,
+      "delivery": "virtual",
+      "needs": [
+        "type-after-nth"
+      ]
+    },
+    {
+      "id": "assert-banana",
+      "op": "assert",
+      "target": "todo-input",
+      "value": "banaXYna",
+      "view": "banaXY^na",
+      "needs": [
+        "type-before-nth"
+      ]
+    },
+    {
+      "id": "seed-ends",
+      "op": "set_value",
+      "target": "todo-input",
+      "value": "xy",
+      "needs": [
+        "assert-banana"
+      ]
+    },
+    {
+      "id": "type-start",
+      "op": "type",
+      "target": "todo-input",
+      "text": "S",
+      "start": true,
+      "delivery": "virtual",
+      "needs": [
+        "seed-ends"
+      ]
+    },
+    {
+      "id": "assert-start",
+      "op": "assert",
+      "target": "todo-input",
+      "value": "Sxy",
+      "view": "S^xy",
+      "needs": [
+        "type-start"
+      ]
+    },
+    {
+      "id": "type-end",
+      "op": "type",
+      "target": "todo-input",
+      "text": "E",
+      "end": true,
+      "delivery": "virtual",
+      "needs": [
+        "assert-start"
+      ]
+    },
+    {
+      "id": "type-default-end",
+      "op": "type",
+      "target": "todo-input",
+      "text": "D",
+      "delivery": "virtual",
+      "needs": [
+        "type-end"
+      ]
+    },
+    {
+      "id": "assert-end",
+      "op": "assert",
+      "target": "todo-input",
+      "value": "SxyED",
+      "view": "SxyED^",
+      "needs": [
+        "type-default-end"
+      ]
+    },
+    {
+      "id": "seed-replace",
+      "op": "set_value",
+      "target": "todo-input",
+      "value": "this is text",
+      "needs": [
+        "assert-end"
+      ]
+    },
+    {
+      "id": "replace-nth",
+      "op": "replace",
+      "target": "todo-input",
+      "old": "is",
+      "new": "was",
+      "nth": 2,
+      "delivery": "virtual",
+      "needs": [
+        "seed-replace"
+      ]
+    },
+    {
+      "id": "assert-replace",
+      "op": "assert",
+      "target": "todo-input",
+      "value": "this was text",
+      "view": "this was^ text",
+      "needs": [
+        "replace-nth"
+      ]
+    },
+    {
+      "id": "seed-replace-once",
+      "op": "set_value",
+      "target": "todo-input",
+      "value": "this is text",
+      "needs": [
+        "assert-replace"
+      ]
+    },
+    {
+      "id": "replace-once",
+      "op": "replace",
+      "target": "todo-input",
+      "old": "text",
+      "new": "words",
+      "delivery": "virtual",
+      "needs": [
+        "seed-replace-once"
+      ]
+    },
+    {
+      "id": "assert-replace-once",
+      "op": "assert",
+      "target": "todo-input",
+      "value": "this is words",
+      "view": "this is words^",
+      "needs": [
+        "replace-once"
+      ]
+    },
+    {
+      "id": "seed-all",
+      "op": "set_value",
+      "target": "todo-input",
+      "value": "middle",
+      "needs": [
+        "assert-replace-once"
+      ]
+    },
+    {
+      "id": "type-replace-all",
+      "op": "type",
+      "target": "todo-input",
+      "text": "all",
+      "replace_all": true,
+      "delivery": "virtual",
+      "needs": [
+        "seed-all"
+      ]
+    },
+    {
+      "id": "assert-all",
+      "op": "assert",
+      "target": "todo-input",
+      "value": "all",
+      "view": "all^",
+      "needs": [
+        "type-replace-all"
+      ]
+    },
+    {
+      "id": "seed-keys",
+      "op": "set_value",
+      "target": "todo-input",
+      "value": "abcd",
+      "needs": [
+        "assert-all"
+      ]
+    },
+    {
+      "id": "key-home",
+      "op": "key",
+      "target": "todo-input",
+      "key": "Home",
+      "delivery": "virtual",
+      "needs": [
+        "seed-keys"
+      ]
+    },
+    {
+      "id": "key-right-1",
+      "op": "key",
+      "target": "todo-input",
+      "key": "Right",
+      "delivery": "virtual",
+      "needs": [
+        "key-home"
+      ]
+    },
+    {
+      "id": "key-right-2",
+      "op": "key",
+      "target": "todo-input",
+      "key": "Right",
+      "delivery": "virtual",
+      "needs": [
+        "key-right-1"
+      ]
+    },
+    {
+      "id": "key-end",
+      "op": "key",
+      "target": "todo-input",
+      "key": "End",
+      "delivery": "virtual",
+      "needs": [
+        "key-right-2"
+      ]
+    },
+    {
+      "id": "assert-keys",
+      "op": "assert",
+      "target": "todo-input",
+      "view": "abcd^",
+      "needs": [
+        "key-end"
+      ]
+    },
+    {
+      "id": "seed-escapes",
+      "op": "set_value",
+      "target": "todo-input",
+      "value": "^a[b]",
+      "needs": [
+        "assert-keys"
+      ]
+    },
+    {
+      "id": "assert-escapes",
+      "op": "assert",
+      "target": "todo-input",
+      "view": "^^a[[b]]^",
+      "needs": [
+        "seed-escapes"
+      ]
+    }
+  ]
+}

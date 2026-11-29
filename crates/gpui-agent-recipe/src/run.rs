@@ -787,6 +787,7 @@ fn send_step(client: &mut AgentClient, step: &PlannedStep) -> Result<Response, C
             text,
             delivery,
             expect_fingerprint,
+            placement,
         },
     ) = (step.key_delay_ms, &step.op)
     else {
@@ -838,6 +839,7 @@ fn send_step(client: &mut AgentClient, step: &PlannedStep) -> Result<Response, C
             } else {
                 None
             },
+            placement: placement.clone(),
         };
         match client.call_response(&op) {
             Ok(resp) if resp.ok => last = Some(resp),

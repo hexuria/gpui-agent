@@ -60,6 +60,34 @@ pub struct TodoApp {
     scrolled_job: Option<crate::scrolled_shot::ScrolledShotJob>,
 }
 
+#[cfg(feature = "embedded-host")]
+fn byte_to_char_offset(value: &str, byte: usize) -> usize {
+    value
+        .get(..byte)
+        .map_or_else(|| value.chars().count(), |prefix| prefix.chars().count())
+}
+
+#[cfg(feature = "embedded-host")]
+fn char_to_byte_offset(value: &str, char_offset: usize) -> usize {
+    value
+        .char_indices()
+        .nth(char_offset)
+        .map_or(value.len(), |(index, _)| index)
+}
+
+#[cfg(feature = "embedded-host")]
+fn selection_chars(
+    value: &str,
+    range: std::ops::Range<usize>,
+) -> Option<gpui_agent::SelectionRange> {
+    (range.start < range.end).then(|| {
+        gpui_agent::SelectionRange::new(
+            byte_to_char_offset(value, range.start),
+            byte_to_char_offset(value, range.end),
+        )
+    })
+}
+
 impl TodoApp {
     #[cfg(feature = "embedded-host")]
     pub fn new(window: &mut Window, cx: &mut Context<Self>, mailbox: Option<AgentMailbox>) -> Self {
@@ -334,8 +362,12 @@ impl TodoApp {
 
     #[cfg(feature = "embedded-host")]
     fn sync_draft_from_input(&mut self, cx: &App) {
-        self.store
-            .set_draft(self.input.read(cx).value().to_string());
+        let input = self.input.read(cx);
+        let value = input.value().to_string();
+        let caret = byte_to_char_offset(&value, input.cursor());
+        let selection = selection_chars(&value, input.selected_range());
+        self.store.set_draft(value);
+        self.store.set_draft_edit_state(caret, selection);
     }
 
     #[cfg(feature = "embedded-host")]
@@ -781,11 +813,19 @@ impl TodoApp {
     #[cfg(feature = "embedded-host")]
     fn sync_input_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let draft = self.store.draft().to_string();
+        let caret = self.store.draft_caret();
+        let selection = self.store.draft_selection();
         if draft.as_str() != self.input.read(cx).value().as_str() {
             self.input.update(cx, |state, cx| {
                 state.set_value(draft.as_str(), window, cx);
             });
         }
+        self.input.update(cx, |state, cx| {
+            let range = selection.unwrap_or(gpui_agent::SelectionRange::new(caret, caret));
+            let start = char_to_byte_offset(&draft, range.start);
+            let end = char_to_byte_offset(&draft, range.end);
+            state.set_selected_range(start..end, cx);
+        });
     }
 
     #[cfg(feature = "embedded-host")]
@@ -885,11 +925,17 @@ impl TodoApp {
                     "path": "gpui.dispatch_event"
                 })))
             }
-            gpui_agent::Op::Type { target, text, .. } => {
+            gpui_agent::Op::Type {
+                target,
+                text,
+                placement,
+                ..
+            } => {
                 let keystrokes = validate_then_click(
                     || parse_virtual_text(text),
                     || Self::virtual_focus(entity, target, window, cx),
                 )?;
+                Self::virtual_set_type_placement(entity, target, placement, window, cx)?;
                 for keystroke in keystrokes {
                     window.dispatch_keystroke(keystroke, cx);
                 }
@@ -897,6 +943,29 @@ impl TodoApp {
                     "delivery": "virtual",
                     "target": target,
                     "text": text,
+                    "path": "gpui.dispatch_keystroke"
+                })))
+            }
+            gpui_agent::Op::Replace {
+                target,
+                old,
+                new,
+                nth,
+                ..
+            } => {
+                let keystrokes = validate_then_click(
+                    || parse_virtual_text(new),
+                    || Self::virtual_focus(entity, target, window, cx),
+                )?;
+                Self::virtual_select_occurrence(entity, target, old, *nth, cx)?;
+                for keystroke in keystrokes {
+                    window.dispatch_keystroke(keystroke, cx);
+                }
+                Ok(gpui_agent::DispatchResult::json(serde_json::json!({
+                    "delivery": "virtual",
+                    "target": target,
+                    "old": old,
+                    "new": new,
                     "path": "gpui.dispatch_keystroke"
                 })))
             }
@@ -914,9 +983,65 @@ impl TodoApp {
                 })))
             }
             _ => Err(gpui_agent::virtual_unavailable(
-                "only click, type, and key support virtual delivery",
+                "only click, type, replace, and key support virtual delivery",
             )),
         }
+    }
+
+    /// Put the real input's caret/selection where a virtual `type` should land.
+    #[cfg(feature = "embedded-host")]
+    fn virtual_set_type_placement(
+        entity: &Entity<Self>,
+        target: &str,
+        placement: &gpui_agent::TypePlacement,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<(), String> {
+        if target != ids::INPUT {
+            return Err(format!("`{target}` is not editable"));
+        }
+        let input = entity.read(cx).input.clone();
+        let (caret, selection) = {
+            let value = input.read(cx).value().to_string();
+            gpui_agent::text_editing::resolve_placement(&value, placement)?
+        };
+        input.update(cx, |state, cx| {
+            if placement.replace_all {
+                state.select_all(window, cx);
+            } else {
+                let value = state.value().to_string();
+                let range = selection.unwrap_or(gpui_agent::SelectionRange::new(caret, caret));
+                let start = char_to_byte_offset(&value, range.start);
+                let end = char_to_byte_offset(&value, range.end);
+                state.set_selected_range(start..end, cx);
+            }
+        });
+        Ok(())
+    }
+
+    /// Select one occurrence in the real input for a virtual `replace`.
+    #[cfg(feature = "embedded-host")]
+    fn virtual_select_occurrence(
+        entity: &Entity<Self>,
+        target: &str,
+        old: &str,
+        nth: Option<usize>,
+        cx: &mut App,
+    ) -> Result<(), String> {
+        if target != ids::INPUT {
+            return Err(format!("`{target}` is not editable"));
+        }
+        let input = entity.read(cx).input.clone();
+        let (start, end) = {
+            let value = input.read(cx).value().to_string();
+            let start = gpui_agent::text_editing::resolve_occurrence(&value, old, nth)?;
+            (
+                char_to_byte_offset(&value, start),
+                char_to_byte_offset(&value, start + old.chars().count()),
+            )
+        };
+        input.update(cx, |state, cx| state.set_selected_range(start..end, cx));
+        Ok(())
     }
 
     /// Click the target's recorded centre; returns the point clicked.

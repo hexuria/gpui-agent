@@ -237,6 +237,35 @@ request per character, `key_delay_ms` apart, as a person types.
 - A 0.4.0 client refuses the field (`recipe_unknown_field`): a recipe that
   paces needs gpui-agent-cli 0.4.1 or later.
 
+### Text placement and caret checks
+
+A `type` step appends at the end by default. The same optional fields as
+the wire op choose where text lands:
+
+```json
+{"id":"insert","op":"type","target":"todo-input","text":"x","after":"a","nth":2}
+{"id":"all","op":"type","target":"todo-input","text":"replacement","replace_all":true}
+{"id":"replace","op":"replace","target":"todo-input","old":"this word","new":"that word"}
+{"id":"caret","op":"assert","target":"todo-input","view":"replacement^"}
+```
+
+`.wants` spelling:
+
+```text
+type todo-input x --after a --nth 2
+type todo-input replacement --replace-all
+replace todo-input "this word" "that word"
+assert todo-input view=replacement^
+```
+
+`--at` takes the current value in marker notation (`^` caret, `[` … `]`
+selection). `^^`, `[[` and `]]` are literal characters. `before` /
+`after` take optional `nth` (1-based). A missing, ambiguous, or
+out-of-range occurrence fails before anything is typed. `key` accepts
+`Left`, `Right`, `Home` and `End`; `assert` and `wait_until` accept
+`view` / `view=` in marker notation. Recipes can use these fields with
+`delivery: "virtual"` as well as the default semantic delivery.
+
 ### Scrolling and bounded `scroll_until`
 
 `scroll` moves a scrollable target by a delta in logical points:
@@ -371,7 +400,7 @@ assert todo-item-1 checked=true
   bounded loop in [Scrolling](#scrolling-and-bounded-scroll_until).
 - `keybinding --id … --scope focused|global`, with `--confirm` for quit
   and `--activate` for focused only. `keybindings` lists the catalog.
-- `assert <target>` takes `name=` / `value=` / `role=` / `checked=` /
+- `assert <target>` takes `name=` / `value=` / `view=` / `role=` / `checked=` /
   `state="exact state"` / `states="one,two"` / `--absent` / `--visible` /
   `--in-viewport`. `state` and every `states` entry must exactly match an
   entry in the node's `states` list.
