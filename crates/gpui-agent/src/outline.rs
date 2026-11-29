@@ -182,6 +182,7 @@ fn head_of(node: &UiNode) -> UiNode {
         role: node.role.clone(),
         name: node.name.clone(),
         value: node.value.clone(),
+        edit: node.edit.clone(),
         checked: node.checked,
         enabled: node.enabled,
         focused: node.focused,

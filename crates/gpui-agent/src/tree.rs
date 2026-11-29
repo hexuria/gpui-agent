@@ -41,6 +41,28 @@ pub const SECRET_MARKERS: &[&str] = &["password", "secret"];
 /// value still changes when text is typed into it.
 pub const SECRET_MASK: char = '•';
 
+/// A character-offset selection range in an editable value. `start == end`
+/// means no selected text; the caret is the offset in `caret`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionRange {
+    /// First selected character offset.
+    pub start: usize,
+    /// End selected character offset (exclusive).
+    pub end: usize,
+}
+
+impl SelectionRange {
+    /// A selection range.
+    pub fn new(start: usize, end: usize) -> Self {
+        Self { start, end }
+    }
+
+    /// `true` when no characters are selected.
+    pub fn is_empty(self) -> bool {
+        self.start == self.end
+    }
+}
+
 /// Axis-aligned bounds in logical pixels. Hosts that cannot measure
 /// layout (headless, or before the first frame) send zeros.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -97,9 +119,41 @@ impl Bounds {
     }
 }
 
+/// Caret and selection state for one editable node. Boxed on `UiNode` so
+/// ordinary nodes do not pay for text-editing metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextEditState {
+    /// Editable value in marker notation (`^` caret, `[`/`]` selection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    /// Caret as a character offset in the editable value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caret: Option<usize>,
+    /// Selected character range, or null when the editable node has no selection.
+    #[serde(default)]
+    pub selection: Option<SelectionRange>,
+}
+
+impl TextEditState {
+    /// Editable state from its parts.
+    pub fn new(
+        view: Option<String>,
+        caret: Option<usize>,
+        selection: Option<SelectionRange>,
+    ) -> Self {
+        Self {
+            view,
+            caret,
+            selection,
+        }
+    }
+}
+
 /// One node of the semantic tree: stable id plus the attributes agents
 /// assert and act on.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One node of the semantic tree: stable id plus the attributes agents
+/// assert and act on.
+#[derive(Debug, Clone)]
 pub struct UiNode {
     /// Stable identifier this app assigned the node (unique per tree).
     pub id: String,
@@ -108,30 +162,25 @@ pub struct UiNode {
     /// Accessible name / visible text.
     pub name: String,
     /// Current value (text in an input, a slider position, …).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// Caret/selection metadata for editable nodes, flattened on the wire
+    /// as `view`, `caret` and `selection`; absent on other nodes.
+    pub edit: Option<Box<TextEditState>>,
     /// Checked state for checkable nodes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<bool>,
     /// Whether the node is enabled.
-    #[serde(default)]
     pub enabled: bool,
     /// Whether the node has focus.
-    #[serde(default)]
     pub focused: bool,
     /// Host-declared visibility. Omitted on the wire deserializes as
     /// `true` so old snapshots stay valid (`serde` default). Serializers
     /// omit `true` to keep trees compact.
-    #[serde(default = "default_visible", skip_serializing_if = "is_visible")]
     pub visible: bool,
     /// Layout bounds; zeros when the host cannot measure.
-    #[serde(default)]
     pub bounds: Bounds,
     /// Extra state strings (`checked`, `disabled`, `password`, …).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub states: Vec<String>,
     /// Child nodes.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<UiNode>,
 }
 
@@ -139,12 +188,118 @@ fn default_visible() -> bool {
     true
 }
 
-#[expect(
-    clippy::trivially_copy_pass_by_ref,
-    reason = "serde skip_serializing_if requires a &T signature"
-)]
-fn is_visible(value: &bool) -> bool {
-    *value
+impl Serialize for UiNode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        let mut len = 6; // id, role, name, enabled, focused, bounds
+        len += usize::from(self.value.is_some());
+        len += usize::from(self.checked.is_some());
+        len += usize::from(!self.visible);
+        len += usize::from(!self.states.is_empty());
+        len += usize::from(!self.children.is_empty());
+        if let Some(edit) = &self.edit {
+            len += usize::from(edit.view.is_some());
+            len += usize::from(edit.caret.is_some());
+            len += 1; // selection is explicit whenever edit state is reported
+        }
+        let mut map = serializer.serialize_map(Some(len))?;
+        map.serialize_entry("id", &self.id)?;
+        map.serialize_entry("role", &self.role)?;
+        map.serialize_entry("name", &self.name)?;
+        if let Some(value) = &self.value {
+            map.serialize_entry("value", value)?;
+        }
+        if let Some(edit) = &self.edit {
+            if let Some(view) = &edit.view {
+                map.serialize_entry("view", view)?;
+            }
+            if let Some(caret) = edit.caret {
+                map.serialize_entry("caret", &caret)?;
+            }
+            map.serialize_entry("selection", &edit.selection)?;
+        }
+        if let Some(checked) = self.checked {
+            map.serialize_entry("checked", &checked)?;
+        }
+        map.serialize_entry("enabled", &self.enabled)?;
+        map.serialize_entry("focused", &self.focused)?;
+        if !self.visible {
+            map.serialize_entry("visible", &self.visible)?;
+        }
+        map.serialize_entry("bounds", &self.bounds)?;
+        if !self.states.is_empty() {
+            map.serialize_entry("states", &self.states)?;
+        }
+        if !self.children.is_empty() {
+            map.serialize_entry("children", &self.children)?;
+        }
+        map.end()
+    }
+}
+
+#[derive(Deserialize)]
+struct UiNodeWire {
+    id: String,
+    role: String,
+    name: String,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    view: Option<String>,
+    #[serde(default)]
+    caret: Option<usize>,
+    #[serde(default)]
+    selection: Option<SelectionRange>,
+    #[serde(default)]
+    checked: Option<bool>,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    focused: bool,
+    #[serde(default = "default_visible")]
+    visible: bool,
+    #[serde(default)]
+    bounds: Bounds,
+    #[serde(default)]
+    states: Vec<String>,
+    #[serde(default)]
+    children: Vec<UiNode>,
+}
+
+impl<'de> Deserialize<'de> for UiNode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = UiNodeWire::deserialize(deserializer)?;
+        let edit = if wire.view.is_some() || wire.caret.is_some() || wire.selection.is_some() {
+            Some(Box::new(TextEditState::new(
+                wire.view,
+                wire.caret,
+                wire.selection,
+            )))
+        } else {
+            None
+        };
+        Ok(Self {
+            id: wire.id,
+            role: wire.role,
+            name: wire.name,
+            value: wire.value,
+            edit,
+            checked: wire.checked,
+            enabled: wire.enabled,
+            focused: wire.focused,
+            visible: wire.visible,
+            bounds: wire.bounds,
+            states: wire.states,
+            children: wire.children,
+        })
+    }
 }
 
 impl UiNode {
@@ -156,6 +311,7 @@ impl UiNode {
             role: role.into(),
             name: name.into(),
             value: None,
+            edit: None,
             checked: None,
             enabled: true,
             focused: false,
@@ -376,6 +532,15 @@ impl UiNode {
     pub fn redact_secrets(&mut self) {
         if self.is_secret() {
             if let Some(masked) = self.redacted_value().map(std::borrow::Cow::into_owned) {
+                if let Some(edit) = self.edit.as_mut()
+                    && edit.view.is_some()
+                {
+                    edit.view = Some(crate::text_editing::marker_view(
+                        &masked,
+                        edit.caret.unwrap_or(masked.chars().count()),
+                        edit.selection,
+                    ));
+                }
                 self.value = Some(masked);
             }
         }
@@ -685,10 +850,10 @@ mod tests {
 
     #[test]
     fn uinode_layout_stays_compact() {
-        // AoS + String fields: 168 bytes on 64-bit with current field order.
+        // AoS + String fields: 176 bytes on 64-bit with current field order.
+        // Editable caret state is boxed so non-editable nodes pay only one pointer.
         // `visible` sits in the existing bool padding before Bounds.
-        // Reordering bools vs Bounds did not shrink this (see docs/PERF.md).
-        assert_eq!(std::mem::size_of::<UiNode>(), 168);
+        assert_eq!(std::mem::size_of::<UiNode>(), 176);
         assert_eq!(std::mem::size_of::<Bounds>(), 16);
     }
 

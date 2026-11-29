@@ -118,6 +118,7 @@ pub(crate) fn tools() -> Vec<Value> {
                     "id": { "type": "string", "description": "Alias for target." },
                     "name": { "type": "string" },
                     "value": { "type": "string" },
+                    "view": { "type": "string", "description": "Expected editable value with ^ caret and [ ] selection markers." },
                     "role": { "type": "string" },
                     "checked": { "type": "boolean" },
                     "exists": { "type": "boolean" },
@@ -167,8 +168,27 @@ pub(crate) fn tools() -> Vec<Value> {
         ),
         tool(
             "type",
-            "Append text to an editable widget. Optional delivery=virtual types through GPUI keystrokes after focusing the target.",
-            with_no_read_back(input_schema_with_delivery(&["target", "text"])),
+            "Type text into an editable widget at the end by default, or at a caret placement (at/before/after/start/end/replace_all). Optional delivery=virtual types through GPUI keystrokes after focusing the target.",
+            with_no_read_back({
+                let mut schema = input_schema_with_delivery(&["target", "text"]);
+                schema["properties"]["at"] = json!({ "type": "string", "description": "Current editable value with one ^ caret marker." });
+                schema["properties"]["before"] = json!({ "type": "string" });
+                schema["properties"]["after"] = json!({ "type": "string" });
+                schema["properties"]["nth"] = json!({ "type": "integer", "minimum": 1 });
+                schema["properties"]["start"] = json!({ "type": "boolean" });
+                schema["properties"]["end"] = json!({ "type": "boolean" });
+                schema["properties"]["replace_all"] = json!({ "type": "boolean" });
+                schema
+            }),
+        ),
+        tool(
+            "replace",
+            "Select one occurrence of old in an editable widget, then type new over it through the widget's own edit path.",
+            with_no_read_back({
+                let mut schema = input_schema_with_delivery(&["target", "old", "new"]);
+                schema["properties"]["nth"] = json!({ "type": "integer", "minimum": 1 });
+                schema
+            }),
         ),
         tool(
             "set_value",
@@ -278,6 +298,7 @@ pub(crate) fn tools() -> Vec<Value> {
                     "id": { "type": "string", "description": "Alias for target." },
                     "name": { "type": "string" },
                     "value": { "type": "string" },
+                    "view": { "type": "string", "description": "Expected editable value with ^ caret and [ ] selection markers." },
                     "role": { "type": "string" },
                     "checked": { "type": "boolean" },
                     "exists": { "type": "boolean" },
@@ -770,6 +791,32 @@ fn call_tool(
                 text: args.string("text")?,
                 delivery: parse_delivery(&args)?,
                 expect_fingerprint: expect_fingerprint(&args)?,
+                placement: gpui_agent::TypePlacement {
+                    at: args.opt_string("at"),
+                    before: args.opt_string("before"),
+                    after: args.opt_string("after"),
+                    nth: args
+                        .get("nth")
+                        .and_then(Value::as_u64)
+                        .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+                    start: args.get("start").and_then(Value::as_bool) == Some(true),
+                    end: args.get("end").and_then(Value::as_bool) == Some(true),
+                    replace_all: args.get("replace_all").and_then(Value::as_bool) == Some(true),
+                },
+            };
+            client.act(&op, read_back(&args)).map_err(fail)?
+        }
+        "replace" => {
+            let op = Op::Replace {
+                target: args.string("target")?,
+                old: args.string("old")?,
+                new: args.string("new")?,
+                nth: args
+                    .get("nth")
+                    .and_then(Value::as_u64)
+                    .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+                delivery: parse_delivery(&args)?,
+                expect_fingerprint: expect_fingerprint(&args)?,
             };
             client.act(&op, read_back(&args)).map_err(fail)?
         }
@@ -1103,6 +1150,7 @@ fn parse_assert_spec(args: &Value) -> Result<AssertSpec, String> {
         target,
         name: args.opt_string("name"),
         value: args.opt_string("value"),
+        view: args.opt_string("view"),
         role: args.opt_string("role"),
         checked: args.get("checked").and_then(Value::as_bool),
         exists: args.get("exists").and_then(Value::as_bool),
@@ -1521,6 +1569,7 @@ mod tests {
             "screenshot",
             "click",
             "type",
+            "replace",
             "set_value",
             "press",
             "scroll",

@@ -1449,6 +1449,9 @@ fn collect_placeholders_in_op(op: &Op, out: &mut BTreeSet<String>) {
             if let Some(value) = &spec.value {
                 collect_placeholders(value, out);
             }
+            if let Some(view) = &spec.view {
+                collect_placeholders(view, out);
+            }
             if let Some(role) = &spec.role {
                 collect_placeholders(role, out);
             }
@@ -1460,9 +1463,27 @@ fn collect_placeholders_in_op(op: &Op, out: &mut BTreeSet<String>) {
             }
         }
         Op::Click { target, .. } => collect_placeholders(target, out),
-        Op::Type { target, text, .. } => {
+        Op::Type {
+            target,
+            text,
+            placement,
+            ..
+        } => {
             collect_placeholders(target, out);
             collect_placeholders(text, out);
+            for value in [&placement.at, &placement.before, &placement.after]
+                .into_iter()
+                .flatten()
+            {
+                collect_placeholders(value, out);
+            }
+        }
+        Op::Replace {
+            target, old, new, ..
+        } => {
+            collect_placeholders(target, out);
+            collect_placeholders(old, out);
+            collect_placeholders(new, out);
         }
         Op::SetValue { target, value, .. } => {
             collect_placeholders(target, out);
@@ -1582,6 +1603,29 @@ fn is_ident(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn substitute_assert_spec(
+    spec: &mut gpui_agent::AssertSpec,
+    set: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    substitute_string_in_place(&mut spec.target, set)?;
+    for value in [
+        &mut spec.name,
+        &mut spec.value,
+        &mut spec.view,
+        &mut spec.role,
+        &mut spec.state,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        substitute_string_in_place(value, set)?;
+    }
+    for state in &mut spec.states {
+        substitute_string_in_place(state, set)?;
+    }
+    Ok(())
+}
+
 /// Keep this match in sync with [`collect_placeholders_in_op`].
 fn substitute_op_in_place(op: &mut Op, set: &BTreeMap<String, String>) -> Result<(), String> {
     match op {
@@ -1608,29 +1652,34 @@ fn substitute_op_in_place(op: &mut Op, set: &BTreeMap<String, String>) -> Result
         | Op::Keybindings
         | Op::Events { .. }
         | Op::Revision => Ok(()),
-        Op::WaitUntil { spec, .. } | Op::Assert { spec } => {
-            substitute_string_in_place(&mut spec.target, set)?;
-            if let Some(name) = &mut spec.name {
-                substitute_string_in_place(name, set)?;
-            }
-            if let Some(value) = &mut spec.value {
+        Op::WaitUntil { spec, .. } | Op::Assert { spec } => substitute_assert_spec(spec, set),
+        Op::Click { target, .. } => substitute_string_in_place(target, set),
+        Op::Type {
+            target,
+            text,
+            placement,
+            ..
+        } => {
+            substitute_string_in_place(target, set)?;
+            substitute_string_in_place(text, set)?;
+            for value in [
+                &mut placement.at,
+                &mut placement.before,
+                &mut placement.after,
+            ]
+            .into_iter()
+            .flatten()
+            {
                 substitute_string_in_place(value, set)?;
-            }
-            if let Some(role) = &mut spec.role {
-                substitute_string_in_place(role, set)?;
-            }
-            if let Some(state) = &mut spec.state {
-                substitute_string_in_place(state, set)?;
-            }
-            for state in &mut spec.states {
-                substitute_string_in_place(state, set)?;
             }
             Ok(())
         }
-        Op::Click { target, .. } => substitute_string_in_place(target, set),
-        Op::Type { target, text, .. } => {
+        Op::Replace {
+            target, old, new, ..
+        } => {
             substitute_string_in_place(target, set)?;
-            substitute_string_in_place(text, set)
+            substitute_string_in_place(old, set)?;
+            substitute_string_in_place(new, set)
         }
         Op::SetValue { target, value, .. } => {
             substitute_string_in_place(target, set)?;
@@ -1881,9 +1930,41 @@ fn parse_wants_step(mut tokens: Vec<String>, id: String) -> Result<RecipeStep, S
             if rest.len() < 2 {
                 return Err("type needs target and text".into());
             }
+            let placement = parse_type_placement(&rest[2..])?;
             Op::Type {
                 target: rest[0].clone(),
                 text: rest[1].clone(),
+                delivery,
+                expect_fingerprint: None,
+                placement,
+            }
+        }
+        "replace" => {
+            let (delivery, rest) = take_delivery(&tokens[1..])?;
+            if rest.len() < 3 {
+                return Err("replace needs target, old text, and new text".into());
+            }
+            let mut nth = None;
+            let mut i = 3;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--nth" => {
+                        i += 1;
+                        let raw = rest.get(i).ok_or_else(|| "missing --nth".to_string())?;
+                        nth =
+                            Some(raw.parse().map_err(|_| {
+                                format!("--nth needs an unsigned integer, got {raw}")
+                            })?);
+                    }
+                    token => return Err(format!("bad replace token `{token}`")),
+                }
+                i += 1;
+            }
+            Op::Replace {
+                target: rest[0].clone(),
+                old: rest[1].clone(),
+                new: rest[2].clone(),
+                nth,
                 delivery,
                 expect_fingerprint: None,
             }
@@ -2320,6 +2401,41 @@ fn take_delivery(tokens: &[String]) -> Result<(DeliveryMode, &[String]), String>
     }
 }
 
+fn parse_type_placement(tokens: &[String]) -> Result<gpui_agent::TypePlacement, String> {
+    let mut placement = gpui_agent::TypePlacement::default();
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i].as_str() {
+            "--at" | "--before" | "--after" | "--nth" => {
+                let flag = tokens[i].as_str();
+                i += 1;
+                let raw = tokens
+                    .get(i)
+                    .ok_or_else(|| format!("missing {flag} value"))?;
+                match flag {
+                    "--at" => placement.at = Some(raw.clone()),
+                    "--before" => placement.before = Some(raw.clone()),
+                    "--after" => placement.after = Some(raw.clone()),
+                    "--nth" => {
+                        placement.nth =
+                            Some(raw.parse().map_err(|_| {
+                                format!("--nth needs an unsigned integer, got {raw}")
+                            })?);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            "--start" => placement.start = true,
+            "--end" => placement.end = true,
+            "--replace-all" | "--replace_all" => placement.replace_all = true,
+            token => return Err(format!("bad type placement token `{token}`")),
+        }
+        i += 1;
+    }
+    placement.validate()?;
+    Ok(placement)
+}
+
 fn parse_assert_spec(tokens: &[String]) -> Result<AssertSpec, String> {
     let mut spec = AssertSpec::default();
     let mut i = 0;
@@ -2346,6 +2462,14 @@ fn parse_assert_spec(tokens: &[String]) -> Result<AssertSpec, String> {
                 tokens
                     .get(i)
                     .ok_or_else(|| "missing --value".to_string())?
+                    .clone(),
+            );
+        } else if token == "--view" {
+            i += 1;
+            spec.view = Some(
+                tokens
+                    .get(i)
+                    .ok_or_else(|| "missing --view".to_string())?
                     .clone(),
             );
         } else if token == "--role" {
@@ -2401,6 +2525,7 @@ fn apply_assert_kv(spec: &mut AssertSpec, key: &str, raw: &str) -> Result<(), St
     match key {
         "name" => spec.name = Some(raw.into()),
         "value" => spec.value = Some(raw.into()),
+        "view" => spec.view = Some(raw.into()),
         "role" => spec.role = Some(raw.into()),
         "checked" => {
             spec.checked = Some(parse_bool(raw)?);

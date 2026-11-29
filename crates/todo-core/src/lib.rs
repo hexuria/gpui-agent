@@ -11,7 +11,8 @@ use gpui_agent::keybinding::{KeybindingInfo, keybinding_unavailable};
 use gpui_agent::protocol::{
     DeliveryMode, HelloInfo, KeybindingScope, Op, PROTOCOL_VERSION, PlatformKind,
 };
-use gpui_agent::tree::{Bounds, UiNode, UiTree};
+use gpui_agent::text_editing::{self, TypePlacement};
+use gpui_agent::tree::{Bounds, SelectionRange, UiNode, UiTree};
 use gpui_agent::virtual_unavailable;
 use serde::{Deserialize, Serialize};
 
@@ -176,6 +177,8 @@ pub struct TodoStore {
     next_id: u64,
     items: Vec<Todo>,
     draft: String,
+    draft_caret: usize,
+    draft_selection: Option<SelectionRange>,
     page: Page,
     confirm_delete: bool,
     sidebar_open: bool,
@@ -205,6 +208,8 @@ impl TodoStore {
             next_id: 1,
             items: Vec::new(),
             draft: String::new(),
+            draft_caret: 0,
+            draft_selection: None,
             page: Page::Todos,
             confirm_delete: false,
             sidebar_open: true,
@@ -294,8 +299,33 @@ impl TodoStore {
         let draft = draft.into();
         if self.draft != draft {
             self.draft = draft;
+            self.draft_caret = self.draft.chars().count();
+            self.draft_selection = None;
             self.bump_revision();
         }
+    }
+
+    /// Record the draft caret/selection reported by a real input widget.
+    pub fn set_draft_edit_state(&mut self, caret: usize, selection: Option<SelectionRange>) {
+        let len = self.draft.chars().count();
+        let caret = caret.min(len);
+        let selection =
+            selection.map(|range| SelectionRange::new(range.start.min(len), range.end.min(len)));
+        if self.draft_caret != caret || self.draft_selection != selection {
+            self.draft_caret = caret;
+            self.draft_selection = selection;
+            self.bump_revision();
+        }
+    }
+
+    /// Draft caret in character offsets.
+    pub fn draft_caret(&self) -> usize {
+        self.draft_caret
+    }
+
+    /// Draft selection in character offsets.
+    pub fn draft_selection(&self) -> Option<SelectionRange> {
+        self.draft_selection
     }
 
     /// Whether the app was asked to quit (`Op::Shutdown` or `app.quit`).
@@ -422,6 +452,8 @@ impl TodoStore {
         self.next_id += 1;
         self.items.push(todo.clone());
         self.draft.clear();
+        self.draft_caret = 0;
+        self.draft_selection = None;
         self.bump_revision();
         Ok(todo)
     }
@@ -535,9 +567,20 @@ impl TodoStore {
         };
 
         UiNode::page(ids::PAGE_TODOS, "Todos")
-            .with_child(
-                UiNode::textbox(ids::INPUT, "What needs doing?").with_value(self.draft.clone()),
-            )
+            .with_child({
+                let mut input =
+                    UiNode::textbox(ids::INPUT, "What needs doing?").with_value(self.draft.clone());
+                input.edit = Some(Box::new(gpui_agent::TextEditState::new(
+                    Some(text_editing::marker_view(
+                        &self.draft,
+                        self.draft_caret,
+                        self.draft_selection,
+                    )),
+                    Some(self.draft_caret),
+                    self.draft_selection,
+                )));
+                input
+            })
             .with_child(UiNode::button(ids::ADD, "Add"))
             .with_child(
                 UiNode::scroll(ids::LIST_SCROLL, "Todo list")
@@ -589,15 +632,48 @@ impl TodoStore {
         Err(format!("cannot click `{target}`"))
     }
 
-    fn type_into(&mut self, target: &str, text: &str) -> Result<DispatchResult, String> {
+    fn type_into(
+        &mut self,
+        target: &str,
+        text: &str,
+        placement: &TypePlacement,
+    ) -> Result<DispatchResult, String> {
         if target != ids::INPUT {
             return Err(format!("`{target}` is not editable"));
         }
-        self.draft.push_str(text);
+        let (caret, selection) = text_editing::resolve_placement(&self.draft, placement)?;
+        self.draft_caret = text_editing::apply_insert(&mut self.draft, caret, selection, text);
+        self.draft_selection = None;
         self.bump_revision();
-        Ok(DispatchResult::json(
-            serde_json::json!({ "value": self.draft }),
-        ))
+        Ok(DispatchResult::json(serde_json::json!({
+            "value": self.draft,
+            "caret": self.draft_caret,
+            "selection": self.draft_selection,
+            "view": text_editing::marker_view(&self.draft, self.draft_caret, self.draft_selection),
+        })))
+    }
+
+    fn replace_text_occurrence(
+        &mut self,
+        target: &str,
+        old: &str,
+        new: &str,
+        nth: Option<usize>,
+    ) -> Result<DispatchResult, String> {
+        if target != ids::INPUT {
+            return Err(format!("`{target}` is not editable"));
+        }
+        let start = text_editing::resolve_occurrence(&self.draft, old, nth)?;
+        let range = SelectionRange::new(start, start + old.chars().count());
+        self.draft_caret = text_editing::apply_insert(&mut self.draft, start, Some(range), new);
+        self.draft_selection = None;
+        self.bump_revision();
+        Ok(DispatchResult::json(serde_json::json!({
+            "value": self.draft,
+            "caret": self.draft_caret,
+            "selection": self.draft_selection,
+            "view": text_editing::marker_view(&self.draft, self.draft_caret, self.draft_selection),
+        })))
     }
 
     fn set_value(&mut self, target: &str, value: &str) -> Result<DispatchResult, String> {
@@ -605,6 +681,8 @@ impl TodoStore {
             return Err(format!("`{target}` is not editable"));
         }
         self.draft = value.to_string();
+        self.draft_caret = self.draft.chars().count();
+        self.draft_selection = None;
         self.bump_revision();
         Ok(DispatchResult::json(
             serde_json::json!({ "value": self.draft }),
@@ -614,10 +692,18 @@ impl TodoStore {
     fn key(&mut self, target: &str, key: &str) -> Result<DispatchResult, String> {
         match (target, key) {
             (ids::INPUT | ids::ADD, "Enter") => self.add_from_draft().map(todo_result),
-            (ids::INPUT, "Backspace") => {
-                self.draft.pop();
-                self.bump_revision();
-                Ok(DispatchResult::empty())
+            (ids::INPUT, "Backspace" | "Delete" | "Left" | "Right" | "Home" | "End") => {
+                if text_editing::apply_key(
+                    &mut self.draft,
+                    &mut self.draft_caret,
+                    &mut self.draft_selection,
+                    key,
+                ) {
+                    self.bump_revision();
+                    Ok(DispatchResult::empty())
+                } else {
+                    Err(format!("unhandled key `{key}` on `{target}`"))
+                }
             }
             _ => Err(format!("unhandled key `{key}` on `{target}`")),
         }
@@ -694,9 +780,18 @@ impl AgentHost for TodoStore {
             bundle_id: None,
             executable: None,
             features: if self.platform == PlatformKind::Desktop {
-                vec!["press".into()]
+                vec![
+                    "press".into(),
+                    gpui_agent::TEXT_PLACEMENT_FEATURE.into(),
+                    gpui_agent::CARET_SELECTION_FEATURE.into(),
+                ]
             } else {
-                vec!["press".into(), "paste".into()]
+                vec![
+                    "press".into(),
+                    "paste".into(),
+                    gpui_agent::TEXT_PLACEMENT_FEATURE.into(),
+                    gpui_agent::CARET_SELECTION_FEATURE.into(),
+                ]
             },
         }
     }
@@ -757,7 +852,19 @@ impl AgentHost for TodoStore {
                 target: Some(target),
                 ..
             } => self.click(target),
-            Op::Type { target, text, .. } => self.type_into(target, text),
+            Op::Type {
+                target,
+                text,
+                placement,
+                ..
+            } => self.type_into(target, text, placement),
+            Op::Replace {
+                target,
+                old,
+                new,
+                nth,
+                ..
+            } => self.replace_text_occurrence(target, old, new, *nth),
             Op::SetValue { target, value, .. } => self.set_value(target, value),
             Op::Key { target, key, .. } => self.key(target, key),
             Op::Keybinding { .. } => self.fire_keybinding(op),
@@ -801,7 +908,7 @@ impl AgentHost for TodoStore {
                 Err("this host presses named targets only; pass a target".into())
             }
             Op::Paste { target, text } if self.platform != PlatformKind::Desktop => {
-                self.type_into(target, text)
+                self.type_into(target, text, &TypePlacement::default())
             }
             Op::Paste { .. } => Err(gpui_agent::unsupported_op("paste")),
             other => Err(gpui_agent::unsupported_op(
@@ -851,7 +958,9 @@ mod tests {
         let r = store.rev;
         // Draft edits through the dispatch path are mutations too —
         // a `snapshot since` must not report `unchanged` after them.
-        store.type_into(ids::INPUT, "m").unwrap();
+        store
+            .type_into(ids::INPUT, "m", &TypePlacement::default())
+            .unwrap();
         assert!(store.rev > r);
         let r = store.rev;
         store.set_value(ids::INPUT, "mi").unwrap();

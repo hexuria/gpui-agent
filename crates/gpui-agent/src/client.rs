@@ -1453,6 +1453,7 @@ impl AgentClient {
             text: text.into(),
             delivery,
             expect_fingerprint: None,
+            placement: crate::TypePlacement::default(),
         })
     }
 
@@ -1688,6 +1689,9 @@ fn read_target(snap: &Response, target: &str) -> Option<(Option<u64>, Target)> {
             state: ReadBack {
                 exists: false,
                 value: None,
+                view: None,
+                caret: None,
+                selection: None,
                 checked: None,
                 focused: None,
                 enabled: None,
@@ -1699,6 +1703,9 @@ fn read_target(snap: &Response, target: &str) -> Option<(Option<u64>, Target)> {
             state: ReadBack {
                 exists: true,
                 value: node.redacted_value().map(std::borrow::Cow::into_owned),
+                view: node.edit.as_ref().and_then(|edit| edit.view.clone()),
+                caret: node.edit.as_ref().and_then(|edit| edit.caret),
+                selection: node.edit.as_ref().and_then(|edit| edit.selection),
                 checked: node.checked,
                 focused: Some(node.focused),
                 enabled: Some(node.enabled),

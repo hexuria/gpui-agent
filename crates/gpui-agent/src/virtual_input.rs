@@ -85,9 +85,13 @@ pub fn keystroke_token(key: &str) -> Result<String, String> {
         "escape" | "esc" => Ok("escape".into()),
         "space" | " " => Ok("space".into()),
         "delete" | "del" => Ok("delete".into()),
+        "left" => Ok("left".into()),
+        "right" => Ok("right".into()),
+        "home" => Ok("home".into()),
+        "end" => Ok("end".into()),
         other if other.chars().count() == 1 => Ok(other.to_string()),
         other => Err(virtual_unavailable(format!(
-            "unhandled virtual key `{other}` (first slice: Enter, Backspace, Tab, Escape, Delete, Space, ASCII)"
+            "unhandled virtual key `{other}` (first slice: Enter, Backspace, Tab, Escape, Delete, Space, Left, Right, Home, End, ASCII)"
         ))),
     }
 }

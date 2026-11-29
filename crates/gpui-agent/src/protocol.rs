@@ -2,7 +2,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::tree::UiTree;
+use crate::text_editing::TypePlacement;
+use crate::tree::{SelectionRange, UiTree};
 
 /// Bump when introducing a breaking change to the wire format.
 pub const PROTOCOL_VERSION: u32 = 2;
@@ -383,6 +384,36 @@ pub enum Op {
         target: String,
         /// The text to input.
         text: String,
+        /// `semantic` (default) or `virtual` in-window events.
+        #[serde(default, skip_serializing_if = "DeliveryMode::is_semantic")]
+        delivery: DeliveryMode,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "integers::optional_u64"
+        )]
+        /// The M5 staleness gate: recompute `UiNode::fingerprint`; mismatch → `stale_target`.
+        expect_fingerprint: Option<u64>,
+        /// Where the typed text lands. Omission keeps the released append-at-end behavior.
+        #[serde(default, flatten)]
+        placement: TypePlacement,
+    },
+    /// Select an occurrence of `old` in an editable node, then type `new` over it
+    /// through the widget's own edit path.
+    Replace {
+        /// The editable node (stable id or visible text).
+        target: String,
+        /// The text occurrence to select.
+        old: String,
+        /// The replacement text to type.
+        new: String,
+        /// One-based occurrence when `old` appears more than once.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "integers::optional_positive_usize"
+        )]
+        nth: Option<usize>,
         /// `semantic` (default) or `virtual` in-window events.
         #[serde(default, skip_serializing_if = "DeliveryMode::is_semantic")]
         delivery: DeliveryMode,
@@ -913,7 +944,7 @@ mod points {
     }
 }
 
-mod integers {
+pub(crate) mod integers {
     use serde::{Deserialize, Deserializer, de::Error};
 
     const PRIVATE_NUMBER: &str = "$serde_json::private::Number";
@@ -952,6 +983,20 @@ mod integers {
         }
     }
 
+    pub(crate) fn optional_positive_usize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<usize>, D::Error> {
+        optional_u64(deserializer)?
+            .map(|value| {
+                if value == 0 {
+                    return Err(D::Error::custom("--nth is 1-based"));
+                }
+                usize::try_from(value)
+                    .map_err(|_| D::Error::custom("unsigned integer exceeds usize"))
+            })
+            .transpose()
+    }
+
     pub(super) fn required_u32<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<u32, D::Error> {
@@ -976,6 +1021,14 @@ pub const UNSUPPORTED_OP: &str = "unsupported_op";
 
 /// `hello.features` capability for exact `UiNode.states` assertions.
 pub const ASSERT_STATES_FEATURE: &str = "assert_states";
+
+/// `hello.features` capability for caret placement, `replace` and
+/// `replace_all` in editable text.
+pub const TEXT_PLACEMENT_FEATURE: &str = "text_placement";
+
+/// `hello.features` capability for reporting caret and selection on
+/// editable nodes and read-backs.
+pub const CARET_SELECTION_FEATURE: &str = "caret_selection";
 
 /// The `unsupported_op: <feature>` error a host returns for an op it
 /// does not implement.
@@ -1031,6 +1084,9 @@ pub struct AssertSpec {
     /// Expected `UiNode::value` (never echoed back for secret nodes).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// Expected editable value plus caret/selection in marker notation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
     /// Expected `UiNode::role`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
@@ -1106,13 +1162,22 @@ pub struct Response {
 }
 
 /// Target state read back after an action.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ReadBack {
     /// Whether the target is still in the tree.
     pub exists: bool,
     /// The target's `UiNode::value` after the action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
+    /// The target's editable value in marker notation after the action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    /// The target's caret character offset after the action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caret: Option<usize>,
+    /// The target's selection after the action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<SelectionRange>,
     /// The target's `UiNode::checked` after the action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<bool>,
@@ -1125,6 +1190,51 @@ pub struct ReadBack {
     /// The target's state differs from the snapshot taken before the
     /// action (or it left the tree).
     pub changed: bool,
+}
+
+impl Serialize for ReadBack {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        let mut len = 2;
+        len += usize::from(self.value.is_some());
+        len += usize::from(self.view.is_some());
+        len += usize::from(self.caret.is_some());
+        len += usize::from(self.caret.is_some());
+        len += usize::from(self.checked.is_some());
+        len += usize::from(self.focused.is_some());
+        len += usize::from(self.enabled.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        map.serialize_entry("exists", &self.exists)?;
+        if let Some(value) = &self.value {
+            map.serialize_entry("value", value)?;
+        }
+        if let Some(view) = &self.view {
+            map.serialize_entry("view", view)?;
+        }
+        if let Some(caret) = self.caret {
+            map.serialize_entry("caret", &caret)?;
+        }
+        // `caret` is the host-support signal: when it is present, selection is
+        // part of the read-back contract and is explicit even when null.
+        if self.caret.is_some() {
+            map.serialize_entry("selection", &self.selection)?;
+        }
+        if let Some(checked) = self.checked {
+            map.serialize_entry("checked", &checked)?;
+        }
+        if let Some(focused) = self.focused {
+            map.serialize_entry("focused", &focused)?;
+        }
+        if let Some(enabled) = self.enabled {
+            map.serialize_entry("enabled", &enabled)?;
+        }
+        map.serialize_entry("changed", &self.changed)?;
+        map.end()
+    }
 }
 
 /// Whether the host will enforce `GPUI_AGENT_TOKEN` on every request.
@@ -1285,6 +1395,7 @@ impl Op {
             text: text.into(),
             delivery: DeliveryMode::Semantic,
             expect_fingerprint: None,
+            placement: TypePlacement::default(),
         }
     }
 
@@ -1295,6 +1406,7 @@ impl Op {
             text: text.into(),
             delivery: DeliveryMode::Virtual,
             expect_fingerprint: None,
+            placement: TypePlacement::default(),
         }
     }
 
@@ -1347,12 +1459,14 @@ impl Op {
                 target,
                 text,
                 delivery,
+                placement,
                 ..
             } => Self::Type {
                 target,
                 text,
                 delivery,
                 expect_fingerprint: Some(fingerprint),
+                placement,
             },
             Self::SetValue { target, value, .. } => Self::SetValue {
                 target,
@@ -1384,6 +1498,11 @@ impl Op {
                 ..
             }
             | Self::Type {
+                target,
+                expect_fingerprint: Some(fp),
+                ..
+            }
+            | Self::Replace {
                 target,
                 expect_fingerprint: Some(fp),
                 ..
@@ -1493,6 +1612,10 @@ impl Op {
         if stateful {
             return Some(ASSERT_STATES_FEATURE);
         }
+        if matches!(self, Self::Assert { spec } | Self::WaitUntil { spec, .. } if spec.view.is_some())
+        {
+            return Some(CARET_SELECTION_FEATURE);
+        }
         Some(match self {
             Self::Screenshot { inline: true, .. } => "screenshot_inline",
             Self::Press {
@@ -1509,6 +1632,8 @@ impl Op {
             Self::LongPress { .. } => "long_press",
             Self::Pinch { .. } => "pinch",
             Self::Viewport { .. } => "viewport",
+            Self::Replace { .. } => TEXT_PLACEMENT_FEATURE,
+            Self::Type { placement, .. } if !placement.is_default() => TEXT_PLACEMENT_FEATURE,
             Self::Paste { .. } => "paste",
             Self::System { action, .. } => action.feature(),
             _ => return None,
@@ -1628,7 +1753,7 @@ impl Op {
     pub fn is_virtual_input(&self) -> bool {
         matches!(
             self,
-            Self::Click { .. } | Self::Type { .. } | Self::Key { .. }
+            Self::Click { .. } | Self::Type { .. } | Self::Replace { .. } | Self::Key { .. }
         ) && self.delivery().is_virtual()
     }
 
@@ -1640,6 +1765,7 @@ impl Op {
             Self::Click { .. }
                 | Self::Type { .. }
                 | Self::SetValue { .. }
+                | Self::Replace { .. }
                 | Self::Key { .. }
                 | Self::Keybinding { .. }
                 | Self::Invoke { .. }
@@ -1665,6 +1791,7 @@ impl Op {
             Self::Click { target, .. }
             | Self::Type { target, .. }
             | Self::SetValue { target, .. }
+            | Self::Replace { target, .. }
             | Self::Key { target, .. }
             | Self::Paste { target, .. } => Some(target),
             Self::Press { target, .. } | Self::LongPress { target, .. } => target.as_deref(),
@@ -1792,6 +1919,7 @@ mod tests {
                     text: "y".into(),
                     delivery: DeliveryMode::Semantic,
                     expect_fingerprint: None,
+                    placement: TypePlacement::default(),
                 },
                 "expect_fingerprint",
             ),

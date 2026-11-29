@@ -53,6 +53,8 @@ GATED = {
     "viewport": ["viewport", "--width", "800", "--height", "600"],
     # Read-back would find no such node and stop before the host is asked.
     "paste": ["paste", "conformance-no-such-node", "x", "--no-read-back"],
+    "text_placement": ["type", "conformance-no-such-node", "x", "--start", "--no-read-back"],
+    "caret_selection": ["assert", "--id", "conformance-no-such-node", "--view", "x^"],
     "system.back": ["system", "back"],
     "system.home": ["system", "home"],
     "system.rotate": ["system", "rotate", "landscape"],

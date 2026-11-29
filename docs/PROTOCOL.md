@@ -58,12 +58,13 @@ servers close on bad JSON the same way.
 | `snapshot` | optional `since`, `format`, `fingerprints` | Semantic UI tree; `since:<rev>` → diff or `unchanged` (see Revisions); `format:"compact"` → one line per visible node; `fingerprints:true` → `id → fingerprint` map |
 | `revision` | | Cheap probe — response `rev` is `AgentHost::revision()` without a tree rebuild |
 | `click` | `target`, optional `delivery`, optional `expect_fingerprint` | Activate a widget by stable id; fingerprint gate below |
-| `type` | `target`, `text`, optional `delivery`, optional `expect_fingerprint` | Append to an editable widget |
+| `type` | `target`, `text`, optional `delivery`, optional placement (`at`/`before`/`after`/`nth`/`start`/`end`/`replace_all`), optional `expect_fingerprint` | Type into an editable widget (end by default) |
+| `replace` | `target`, `old`, `new`, optional `nth`, optional `delivery`, optional `expect_fingerprint` | Select one occurrence of `old`, then type `new` over it through the widget's edit path |
 | `set_value` | `target`, `value`, optional `expect_fingerprint` | Replace editable value (semantic only) |
-| `key` | `target`, `key`, optional `delivery`, optional `expect_fingerprint` | `Enter`, `Backspace`, … (no modifiers; SECURITY I1) |
+| `key` | `target`, `key`, optional `delivery`, optional `expect_fingerprint` | `Enter`, `Backspace`, `Left`, `Right`, `Home`, `End`, … (no modifiers; SECURITY I1) |
 | `keybinding` | `binding` (Action id), `scope` (`focused` \| `global`), optional `chord`, `confirm`, `activate` | Fire the GPUI **Action** the keymap would. Never OS HID. |
 | `keybindings` | | List `{id, chord, scope, dangerous}`. Alias `keybinding.list`. |
-| `assert` | `target`, optional `name`/`value`/`role`/`checked`/`exists`/`visible`/`in_viewport`/`state`/`states` | Check snapshot fields. `exists` is tree presence. `visible` is host-declared. `in_viewport` is geometry (see below). |
+| `assert` | `target`, optional `name`/`value`/`view`/`role`/`checked`/`exists`/`visible`/`in_viewport`/`state`/`states` | Check snapshot fields. `exists` is tree presence. `visible` is host-declared. `in_viewport` is geometry (see below). |
 | `invoke` | `name`, `args` | Named host command **defined by the app** |
 | `wait` | optional `timeout_ms` | `None`: immediate hello (even if `ready: false`). `Some(ms)`: poll `hello.ready` until true or `wait timed out` (sleep ≤ 10 ms between polls) |
 | `wait_until` | `timeout_ms`, same fields as `assert` | Poll `assert` until ok or `wait_until timed out: …`. **Not** a `wait` extension — `wait` stays ready/paint only. |
@@ -199,7 +200,7 @@ responses carry `rev` too — they combine with `since`.
 
 ## Target fingerprint gate (`expect_fingerprint`)
 
-`click` / `type` / `set_value` / `key` accept optional
+`click` / `type` / `replace` / `set_value` / `key` accept optional
 `expect_fingerprint: <u64>` — the value the client read for the target
 from `snapshot {fingerprints:true}`. The host recomputes the target's
 fingerprint **in the same call, before dispatching** (on the UI thread
@@ -308,7 +309,74 @@ To type a secret without putting it in the process list or the shell
 history, pipe it: `gpui-agent type --stdin <id> < secret.txt` (also
 `set-value --stdin`, `paste --stdin`).
 
-## Delivery modes (`click` / `type` / `key`)
+## Editable text placement, caret and selection
+
+Marker notation is used for input and read-back alike: `^` is the caret
+and `[` … `]` is the selection. `^^`, `[[` and `]]` mean the literal
+characters. Caret and selection offsets count Unicode scalar characters,
+not bytes or UTF-16 units.
+
+`type` appends at the end by default (`end`). One placement may choose a
+different landing point:
+
+```json
+{"v":2,"id":"1","op":"type","target":"email","text":"x","at":"previous^ value"}
+{"v":2,"id":"2","op":"type","target":"f","text":"x","after":"a","nth":2}
+{"v":2,"id":"3","op":"type","target":"f","text":"x","start":true}
+{"v":2,"id":"4","op":"type","target":"f","text":"x","replace_all":true}
+```
+
+- `at` is the field's current value with one `^`; after removing the
+  marker it must equal the current value exactly. A selection in the
+  marker text is replaced by the typed text.
+- `before` / `after` choose an occurrence of their text, which may be one
+  character. `nth` is 1-based and required when there is more than one
+  occurrence. Missing, ambiguous, and out-of-range occurrences fail with
+  the count in the error and type nothing.
+- `start` / `end` choose the ends. Character offsets (`at: 7`) are not
+  part of the API.
+- `replace_all` selects the whole value through the widget's own edit
+  path, then types over it. `set_value` remains the semantic no-keys
+  replacement.
+
+`replace` selects one occurrence of `old` (`nth` as above) and types
+`new` over it through the widget's own edit path:
+
+```json
+{"v":2,"id":"5","op":"replace","target":"f","old":"this word","new":"that word"}
+```
+
+Editable tree nodes and the read-back of `type` and `replace` report
+`view` (the value in marker notation, for example `"this [is] te^xt"`),
+`caret` (a character offset), and `selection` (`{"start", "end"}` or
+null). Hosts that cannot report them omit the fields and do not list
+`caret_selection` in `hello.features`; hosts that implement placement
+list `text_placement`. Secret values keep the same masking rule: marker
+positions may be reported, text never is.
+
+`assert` and `wait_until` accept `view` to check value, caret and
+selection in one predicate:
+
+```bash
+gpui-agent assert --id email --view "new@x.com^"
+```
+
+`key` also accepts `Left`, `Right`, `Home` and `End`, still without
+modifiers. Virtual delivery accepts the same names case-insensitively
+before mapping them to GPUI key tokens. Placements, `replace` and
+`replace_all` work in both `semantic` and `virtual` delivery.
+
+CLI examples:
+
+```bash
+gpui-agent type email x --at 'previous^ value'
+gpui-agent type f x --after a --nth 2
+gpui-agent type f replacement --replace-all
+gpui-agent replace f 'this word' 'that word' --nth 2
+gpui-agent key f Left
+```
+
+## Delivery modes (`click` / `type` / `replace` / `key`)
 
 `delivery` is optional and defaults to **`semantic`**. Omitted on the wire
 so v1 clients stay valid.
