@@ -873,6 +873,15 @@ pub fn apply_params(
             }
         }
     }
+    if let Some((name, _)) = bound
+        .iter()
+        .find(|(_, value)| value.contains(STEP_NODE_REF_MARKER))
+    {
+        return Err(err(
+            RecipeErrorCode::InvalidParamValue,
+            format!("--set {name}=… contains a reserved step-reference marker"),
+        ));
+    }
     let mut out = recipe.clone();
     for step in &mut out.steps {
         if let Op::Invoke { args, .. } = &mut step.op {
@@ -960,6 +969,30 @@ pub fn lint_recipe(recipe: &Recipe, registry: &Registry) -> Vec<RecipeError> {
         .collect();
 
     for step in &recipe.steps {
+        let op_has_marker = serde_json::to_value(&step.op)
+            .is_ok_and(|value| {
+                let mut strings = Vec::new();
+                value_strings(&value, &mut strings);
+                strings
+                    .iter()
+                    .any(|text| text.contains(STEP_NODE_REF_MARKER))
+            });
+        let until_has_marker = step
+            .until
+            .as_deref()
+            .is_some_and(|text| text.contains(STEP_NODE_REF_MARKER));
+        if op_has_marker || until_has_marker {
+            errors.push(
+                err(
+                    Code::InvalidStep,
+                    format!(
+                        "step `{}` contains a reserved step-reference marker",
+                        step.id
+                    ),
+                )
+                .at_step(&step.id),
+            );
+        }
         if let Some(delay) = step.key_delay_ms
             && !(1..=MAX_KEY_DELAY_MS).contains(&delay)
         {
