@@ -429,6 +429,31 @@ fn long_wait_does_not_extend_connection_retry_budget() {
 }
 
 #[test]
+fn stateful_gated_wait_does_not_extend_connection_retry_budget() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let op = Op::WaitUntil {
+        timeout_ms: 1_000,
+        spec: AssertSpec {
+            target: "button".into(),
+            state: Some("enabled".into()),
+            ..AssertSpec::default()
+        },
+    };
+    let mut client = AgentClient::connect(addr)
+        .with_timeout(Duration::from_millis(200))
+        .as_written();
+    let started = std::time::Instant::now();
+    let error = client.call(&op).unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(1_000),
+        "connect retries used the wait reply budget: {elapsed:?}: {error}"
+    );
+}
+
+#[test]
 fn gated_no_reply_is_reported_once_within_the_shared_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

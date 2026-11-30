@@ -1,7 +1,6 @@
 use std::io::{BufReader, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::Result;
 use gpui_agent::client::AgentClient;
@@ -103,7 +102,7 @@ pub(crate) fn tools() -> Vec<Value> {
             json!({
                 "type": "object",
                 "properties": {
-                    "timeout_ms": { "type": "integer", "description": "Client connect retry budget in milliseconds." }
+                    "timeout_ms": { "type": "integer", "description": "Host wait budget in milliseconds; connect retries keep the client timeout." }
                 }
             }),
         ),
@@ -691,13 +690,6 @@ fn parse_screenshot_mode(args: &Value) -> Result<gpui_agent::ScreenshotMode, Str
     }
 }
 
-fn wait_reply_timeout(reply_timeout: Duration, bound_ms: Option<u64>) -> Duration {
-    let bound = bound_ms
-        .map(|ms| Duration::from_millis(ms.saturating_add(2_000)))
-        .unwrap_or_default();
-    reply_timeout.max(bound)
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "one arm per MCP tool; splitting splits the tool table"
@@ -715,14 +707,8 @@ fn call_tool(
     let wait = requested_wait(name, &args)?;
     let resp = match name {
         "wait" => {
-            // The wait's bound holds for this call only: the tools after it
-            // get the server's reply timeout back.
-            let reply_timeout = client.timeout();
-            let bound_ms = args.get("timeout_ms").and_then(Value::as_u64);
-            client.set_timeout(wait_reply_timeout(reply_timeout, bound_ms));
-            let ready = client.call(&Op::Wait { timeout_ms: None });
-            client.set_timeout(reply_timeout);
-            ready.map_err(fail)?
+            let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64);
+            client.call(&Op::Wait { timeout_ms }).map_err(fail)?
         }
         "wait_until" => {
             let timeout_ms = args
@@ -730,11 +716,9 @@ fn call_tool(
                 .and_then(Value::as_u64)
                 .ok_or_else(|| "missing integer `timeout_ms`".to_string())?;
             let spec = parse_assert_spec(&args)?;
-            let reply_timeout = client.timeout();
-            client.set_timeout(wait_reply_timeout(reply_timeout, Some(timeout_ms)));
-            let ready = client.call(&Op::WaitUntil { timeout_ms, spec });
-            client.set_timeout(reply_timeout);
-            ready.map_err(fail)?
+            client
+                .call(&Op::WaitUntil { timeout_ms, spec })
+                .map_err(fail)?
         }
         "hello" => client.call(&Op::Hello).map_err(fail)?,
         "snapshot" => {
@@ -944,10 +928,7 @@ fn call_tool(
     // One call: the action, the wait for the state it should produce, and
     // the tree that state shows, compact. A wait that fails reports the
     // action's delivery status, since the action itself went through.
-    let reply_timeout = client.timeout();
-    client.set_timeout(wait_reply_timeout(reply_timeout, Some(timeout_ms)));
     let waited = client.wait_after(&wait, timeout_ms);
-    client.set_timeout(reply_timeout);
     let compact = waited.map_err(|failure| {
         fail(CallFailure {
             delivery_status: resp.delivery_status,
@@ -1573,6 +1554,7 @@ impl ArgsExt for Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn mcp_tools_are_generic_protocol_ops() {
@@ -1680,22 +1662,6 @@ mod tests {
         ] {
             assert!(parse_assert_spec(&args).is_err(), "{args}");
         }
-    }
-
-    #[test]
-    fn mcp_wait_reply_timeout_covers_the_bound_and_preserves_longer_values() {
-        assert_eq!(
-            wait_reply_timeout(Duration::from_secs(8), Some(20_000)),
-            Duration::from_secs(22)
-        );
-        assert_eq!(
-            wait_reply_timeout(Duration::from_secs(30), Some(20_000)),
-            Duration::from_secs(30)
-        );
-        assert_eq!(
-            wait_reply_timeout(Duration::from_secs(8), None),
-            Duration::from_secs(8)
-        );
     }
 
     #[test]

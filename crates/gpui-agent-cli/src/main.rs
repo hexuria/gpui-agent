@@ -145,7 +145,7 @@ enum Command {
     Sessions,
     /// Block until the host answers hello/ready.
     Wait {
-        /// How long the client retries connecting (milliseconds).
+        /// How long the host waits before giving up (milliseconds).
         #[arg(long)]
         timeout_ms: Option<u64>,
     },
@@ -573,13 +573,6 @@ fn connect(addr: SocketAddr, timeout: Option<Duration>) -> AgentClient {
     }
 }
 
-fn wait_reply_timeout(reply_timeout: Duration, bound_ms: Option<u64>) -> Duration {
-    let bound = bound_ms
-        .map(|ms| Duration::from_millis(ms.saturating_add(2_000)))
-        .unwrap_or_default();
-    reply_timeout.max(bound)
-}
-
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -962,10 +955,7 @@ fn run() -> Result<()> {
         match &wait {
             None => print_resp(&resp),
             Some((wait, timeout_ms)) => {
-                let reply_timeout = request_timeout.unwrap_or_else(|| client.timeout());
-                client.set_timeout(wait_reply_timeout(reply_timeout, Some(*timeout_ms)));
                 let waited = client.wait_after(wait, *timeout_ms);
-                client.set_timeout(reply_timeout);
                 let compact = call(waited.map_err(|failure| CallFailure {
                     delivery_status: resp.delivery_status,
                     ..failure
@@ -981,8 +971,6 @@ fn run() -> Result<()> {
     };
     match cli.command {
         Command::Wait { timeout_ms } => {
-            let reply_timeout = request_timeout.unwrap_or_else(|| client.timeout());
-            client.set_timeout(wait_reply_timeout(reply_timeout, timeout_ms));
             print_resp(&call(client.call(&Op::Wait { timeout_ms }))?);
         }
         Command::WaitUntil {
@@ -1003,8 +991,6 @@ fn run() -> Result<()> {
             if states.iter().any(|entry| entry.trim().is_empty()) {
                 return Err(anyhow!("--states entries must not be empty"));
             }
-            let reply_timeout = request_timeout.unwrap_or_else(|| client.timeout());
-            client.set_timeout(wait_reply_timeout(reply_timeout, Some(timeout_ms)));
             let spec = AssertSpec {
                 target: id,
                 name,
@@ -1580,22 +1566,6 @@ mod tests {
         for within in ["NaN,1", "inf,1", "1e400,1", "-1,2", "1,-2"] {
             assert!(parse_within(Some(within.into())).is_err(), "{within}");
         }
-    }
-
-    #[test]
-    fn wait_reply_timeout_covers_the_bound_and_preserves_longer_explicit_values() {
-        assert_eq!(
-            wait_reply_timeout(Duration::from_secs(8), Some(20_000)),
-            Duration::from_secs(22)
-        );
-        assert_eq!(
-            wait_reply_timeout(Duration::from_secs(30), Some(20_000)),
-            Duration::from_secs(30)
-        );
-        assert_eq!(
-            wait_reply_timeout(Duration::from_secs(8), None),
-            Duration::from_secs(8)
-        );
     }
 
     #[test]
