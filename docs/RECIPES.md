@@ -288,7 +288,10 @@ scroll_until list row-42 --dy 120 --max-steps 8
 
 The client snapshots before the first scroll. It searches only the target
 container's visible descendants, skipping hidden subtrees; the container itself
-and matching nodes elsewhere in the tree do not count. `until` is a regex-lite
+and matching nodes elsewhere in the tree do not count. Container lookup ignores
+hidden containers and their subtrees, prefers an exact stable-id match over a
+visible-name match, and refuses duplicate visible matches as ambiguous instead
+of choosing the first one. `until` is a regex-lite
 pattern anchored to the whole stable id or whole visible text (`row-1` does not
 match `row-10`; use `row-.*` for a prefix). When the host provides bounds for
 both container and node, the node must intersect the container's bounds; when

@@ -464,13 +464,43 @@ struct UntilScan {
     signature: u64,
 }
 
-fn find_container<'a>(node: &'a UiNode, target: &str) -> Option<&'a UiNode> {
-    if node.id == target || node.name == target {
-        return Some(node);
+fn collect_container_matches<'a>(node: &'a UiNode, target: &str, matches: &mut Vec<&'a UiNode>) {
+    if !node.visible {
+        return;
     }
-    node.children
+    if node.id == target || node.name == target {
+        matches.push(node);
+    }
+    for child in &node.children {
+        collect_container_matches(child, target, matches);
+    }
+}
+
+/// Find the visible container named by `target`. Stable ids outrank visible
+/// names, and repeated matches are ambiguous instead of first-depth-first luck.
+fn find_container<'a>(roots: &'a [UiNode], target: &str) -> Result<Option<&'a UiNode>, String> {
+    let mut matches = Vec::new();
+    for root in roots {
+        collect_container_matches(root, target, &mut matches);
+    }
+    let ids: Vec<&UiNode> = matches
         .iter()
-        .find_map(|child| find_container(child, target))
+        .copied()
+        .filter(|node| node.id == target)
+        .collect();
+    let (kind, candidates) = if ids.is_empty() {
+        ("name", matches)
+    } else {
+        ("id", ids)
+    };
+    match candidates.as_slice() {
+        [] => Ok(None),
+        [node] => Ok(Some(*node)),
+        many => Err(format!(
+            "scroll_until container `{target}` is ambiguous: {} visible {kind} matches",
+            many.len()
+        )),
+    }
 }
 
 fn bounds_inside_container(node: &UiNode, container: &UiNode) -> bool {
@@ -548,22 +578,24 @@ fn snapshot_scan(
         .tree
         .as_ref()
         .ok_or_else(|| CallFailure::from_message("scroll_until snapshot carried no tree"))?;
-    let container = tree
-        .nodes
-        .iter()
-        .find_map(|node| find_container(node, target))
-        .ok_or_else(|| {
-            CallFailure::with_code(
-                format!("scroll_until container `{target}` is not in the snapshot"),
+    let container = match find_container(&tree.nodes, target) {
+        Ok(Some(container)) => container,
+        Ok(None) => {
+            return Err(CallFailure::with_code(
+                format!("scroll_until container `{target}` is not visible in the snapshot"),
                 gpui_agent::error_code::TARGET_GONE,
                 Some(DeliveryStatus::NotDelivered),
-            )
-        })?;
-    let node = if container.visible {
-        matching_descendant(container, container, pattern)
-    } else {
-        None
+            ));
+        }
+        Err(message) => {
+            return Err(CallFailure::with_code(
+                message,
+                gpui_agent::error_code::BAD_REQUEST,
+                Some(DeliveryStatus::NotDelivered),
+            ));
+        }
     };
+    let node = matching_descendant(container, container, pattern);
     Ok(UntilScan {
         node,
         rev: response.rev.or(tree.rev),
