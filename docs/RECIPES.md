@@ -21,7 +21,7 @@ without a new format version or a new major crate version.
 | --- | --- |
 | Recipe file | Fields and rules in [Recipe format](#recipe-format); `schemas/recipe.v1.schema.json` |
 | `.wants` | Line grammar in [`.wants`](#wants) |
-| CLI | `recipe validate`, `recipe plan`, `recipe run`, their flags, exit status, and what is printed on stdout |
+| CLI | `recipe validate`, `recipe plan`, `recipe run`, `recipe schema`, their flags, exit status, and what is printed on stdout |
 | MCP | `recipe_validate`, `recipe_plan`, `recipe_run`, their arguments and results |
 | Plan JSON | Fields in [Plan](#plan), versioned by `v` |
 | Receipt JSON | Fields in [Receipt](#receipt), versioned by `v` |
@@ -471,6 +471,57 @@ what keeps names like `nav.go` honest: the demo host declares it once in
 its table, and validation, the wire listing, and the pre-dispatch
 argument check all read that one row.
 
+### A schema per app: `recipe schema`
+
+`schemas/recipe.v1.schema.json` leaves `invoke.args` untyped, because
+what an invoke takes is defined by the app, not by the recipe format.
+`gpui-agent recipe schema` prints that same schema specialized for one
+app: the generic `invoke` step branch is replaced by one branch per
+invoke the registry knows, so an editor — or any JSON Schema validator —
+can check an invoke step's `args` before `recipe validate` runs.
+
+```bash
+gpui-agent recipe schema --schema examples/schemas/todo.json > todo.recipe.schema.json
+gpui-agent --session todo recipe schema > todo.recipe.schema.json   # from the live table
+```
+
+The invoke metadata is exactly the registry validation uses: schema
+files offline, the live host's table merged in when a target is named on
+the command line — never from the ambient target environment variables
+alone. Each branch:
+
+- pins `name` as a `const` — a name no branch carries matches none,
+  exactly as `recipe_unknown_invoke` fails closed;
+- builds `args` from the invoke's argument specs: one property per
+  argument, `required` the union of the schema's `required` and the
+  specs marked required, an embedded per-argument `"schema": …`
+  reflected and composed with the top-level type, closed
+  `additionalProperties` when the invoke lists its args (including
+  `"args": {}`) and open when it does not. A required name with no
+  argument spec is declared untyped, so the closed object does not
+  reject what validation accepts;
+- admits a string holding a `$param` placeholder for every typed
+  argument, because `"id": "$id"` is valid before binding;
+- requires the `args` key itself when the invoke has required arguments
+  and accepts `null` when it has none — both mirror validation reading
+  missing or null `args` as `{}`. An invoke that neither lists its args
+  nor requires any accepts any `args` value at all, exactly as
+  validation does.
+
+The generated schema is compiled offline before it is printed; embedded
+argument schemas that use internal `$ref` / `$dynamicRef` pointers keep
+their meaning through a preserved or generated deterministic `$id`. When
+an embedded object or array argument holds a placeholder-shaped string at
+any depth, a recursive generated probe relaxes the embedded schema for
+that value, mirroring validation's unbound-value rule. It stays an editor
+aid, not the validator. Unknown `needs`, cycles, undeclared or unused
+params, and the exact `$$` escaping and `$<step>.node` runtime-reference
+rules are all things a JSON Schema cannot state exactly, so
+`recipe validate` remains the authority. The one-directional contract,
+pinned by `crates/gpui-agent-recipe/tests/schema_parity.rs` against the
+generated todo schema: what `recipe validate` accepts, the generated
+schema accepts.
+
 ### Confirmation
 
 - A plan containing `shutdown`, or a quit keybinding, has
@@ -539,6 +590,7 @@ assert todo-item-1 checked=true
 | `recipe validate <path>` | Only with `--addr` / `--connect` / `--session` | No | Parse and check every rule above |
 | `recipe plan <path> [--set k=v]… [--order-check]` | Only with `--addr` / `--connect` / `--session` | No | Validate, bind params, print the [plan](#plan) |
 | `recipe run <path> [--set k=v]… [--yes] [--receipt-out FILE] [--screenshot-dir DIR [--screenshot-flagged]]` | Yes | Yes | Plan, run, print the [receipt](#receipt) |
+| `recipe schema` | Only with `--addr` / `--connect` / `--session` | No | Print the recipe JSON Schema [specialized for the app's invokes](#a-schema-per-app-recipe-schema), for editors |
 | `recipe resolve '<intent>'` | Only with `--addr` / `--connect` / `--session` | No | Experimental. Map prose to a schema-backed op, or fail |
 
 All take `--schema PATH`. `recipe run` requires a non-empty
@@ -565,6 +617,7 @@ Output contract:
 | --- | --- | --- | --- |
 | `validate` ok | 0 | `{"ok": true, "name", "steps", "params" (names), "input_schema", "explicit_needs"}` | |
 | `plan` ok | 0 | Plan JSON (or order-check JSON) | |
+| `schema` ok | 0 | The generated recipe JSON Schema | |
 | `run` ok | 0 | Receipt JSON, `ok: true` | |
 | Rejected before running | 1 | Error envelope | `error: <text>` |
 | `run`, a step failed | 1 | Partial receipt JSON, `ok: false` | `error: <text>` |

@@ -15,7 +15,9 @@
 
 use std::path::Path;
 
-use gpui_agent_recipe::{Recipe, todo_registry, validate_recipe};
+use gpui_agent_recipe::{
+    Recipe, base_recipe_schema, recipe_schema_for_registry, todo_registry, validate_recipe,
+};
 use serde_json::{Map, Value, json};
 
 /// The schema, or `None` outside the workspace: the published crate does
@@ -272,6 +274,75 @@ fn schema_and_parser_agree_on_documents() {
         problems.is_empty(),
         "{} of {tried} documents disagree:\n{}",
         problems.len(),
+        problems.join("\n")
+    );
+}
+
+/// The generated per-app schema, specialized with the same todo registry
+/// validation uses. Unlike the static file this is always available to the
+/// published crate, so there is no workspace-only escape hatch.
+fn generated_todo_schema() -> Value {
+    recipe_schema_for_registry(&base_recipe_schema(), &todo_registry())
+        .expect("the todo registry generates a compilable schema")
+}
+
+fn invoke_doc(name: &str, args: &Value, params: &[&str]) -> Value {
+    json!({
+        "name": "probe",
+        "params": params,
+        "steps": [{"id": "invoke", "op": "invoke", "name": name, "args": args}],
+    })
+}
+
+#[test]
+fn generated_schema_agrees_with_validate_on_the_issue_115_rows() {
+    let validator = jsonschema::validator_for(&generated_todo_schema())
+        .expect("the generated todo schema compiles");
+    let rows = [
+        ("todo.add", json!({"title": "Buy milk"}), &[][..], true),
+        ("todo.add", json!({"title": 5}), &[][..], false),
+        (
+            "todo.add",
+            json!({"title": "x", "colour": "red"}),
+            &[][..],
+            false,
+        ),
+        ("todo.add", json!({}), &[][..], false),
+        ("todo.list", json!({"limit": 5}), &[][..], false),
+        ("todo.nope", json!({"x": 1}), &[][..], false),
+        ("todo.toggle", json!({"id": "$id"}), &["id"][..], true),
+    ];
+    for (name, args, params, expected) in rows {
+        let doc = invoke_doc(name, &args, params);
+        let schema_valid = validator.is_valid(&doc);
+        let validate_valid = Recipe::from_value(&doc)
+            .is_ok_and(|recipe| validate_recipe(&recipe, &todo_registry()).is_ok());
+        assert_eq!(
+            schema_valid, validate_valid,
+            "{name} args must agree (schema {schema_valid}, validate {validate_valid})"
+        );
+        assert_eq!(schema_valid, expected, "{name} issue-table verdict");
+    }
+}
+
+#[test]
+fn generated_schema_accepts_every_valid_full_recipe_mutation() {
+    let validator = jsonschema::validator_for(&generated_todo_schema())
+        .expect("the generated todo schema compiles");
+    let full = full_recipe();
+    let mut problems = Vec::new();
+    for (what, doc) in
+        std::iter::once(("whole document".to_string(), full.clone())).chain(one_change_from(&full))
+    {
+        let validates = Recipe::from_value(&doc)
+            .is_ok_and(|recipe| validate_recipe(&recipe, &todo_registry()).is_ok());
+        if validates && !validator.is_valid(&doc) {
+            problems.push(what);
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "valid documents the generated schema rejects:\n{}",
         problems.join("\n")
     );
 }

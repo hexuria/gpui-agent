@@ -1375,14 +1375,7 @@ pub(crate) fn check_invoke_args(
         _ if schema.args.is_none() && schema.required.is_empty() => return Ok(()),
         _ => return Err(format!("invoke `{}` args must be an object", schema.name)),
     };
-    let required = schema.required.iter().map(String::as_str).chain(
-        schema
-            .args
-            .iter()
-            .flatten()
-            .filter(|(_, spec)| spec.required)
-            .map(|(name, _)| name.as_str()),
-    );
+    let required = schema.required_args();
     for name in required {
         if !map.contains_key(name) {
             return Err(format!(
@@ -1422,19 +1415,10 @@ pub(crate) fn check_invoke_args(
         if !bound && value.as_str().is_some_and(string_has_placeholder) {
             continue;
         }
-        let ok = match spec.ty.as_str() {
-            "string" => value.is_string(),
-            "number" => value.is_number(),
-            "integer" => value.is_i64() || value.is_u64(),
-            "bool" | "boolean" => value.is_boolean(),
-            "object" => value.is_object(),
-            "array" => value.is_array(),
-            "any" => true,
-            // `OpSchema::validate` refuses unknown spellings before a
-            // schema reaches the registry. Fail closed here too rather
-            // than silently disabling the check for a hand-built schema.
-            _ => false,
-        };
+        // `OpSchema::validate` refuses unknown spellings before a schema
+        // reaches the registry. Fail closed here too rather than silently
+        // disabling the check for a hand-built schema.
+        let ok = crate::schema::ArgType::parse(&spec.ty).is_some_and(|ty| ty.accepts(value));
         if !ok {
             return Err(format!(
                 "invoke `{}` arg `{name}` must be {}, got {value}",
@@ -1516,14 +1500,16 @@ pub(crate) fn coerce_invoke_args(
         let Some(Value::String(text)) = bound.get(name) else {
             continue;
         };
-        let parsed = match spec.ty.as_str() {
-            "number" => text.parse::<serde_json::Number>().ok().map(Value::Number),
-            "integer" => text
+        let parsed = match crate::schema::ArgType::parse(&spec.ty) {
+            Some(crate::schema::ArgType::Number) => {
+                text.parse::<serde_json::Number>().ok().map(Value::Number)
+            }
+            Some(crate::schema::ArgType::Integer) => text
                 .parse::<i64>()
                 .map(Value::from)
                 .or_else(|_| text.parse::<u64>().map(Value::from))
                 .ok(),
-            "bool" | "boolean" => text.parse::<bool>().ok().map(Value::Bool),
+            Some(crate::schema::ArgType::Boolean) => text.parse::<bool>().ok().map(Value::Bool),
             _ => continue,
         };
         let value = parsed.ok_or_else(|| {

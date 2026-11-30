@@ -599,3 +599,153 @@ fn mcp_recipe_validate_reads_the_live_table() {
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(text["ok"], true, "{text}");
 }
+
+/// Invoke names carried by a printed `recipe schema` document: one branch
+/// per invoke the registry behind the command knew.
+fn schema_invoke_names(schema: &Value) -> Vec<&str> {
+    schema["$defs"]["step"]["oneOf"]
+        .as_array()
+        .expect("step variants")
+        .iter()
+        .filter(|branch| branch["properties"]["op"]["const"] == "invoke")
+        .map(|branch| {
+            branch["properties"]["name"]["const"]
+                .as_str()
+                .expect("every generated invoke branch pins its name")
+        })
+        .collect()
+}
+
+#[test]
+fn schema_is_offline_without_a_target() {
+    let runtime = RuntimeRoot::new();
+    let _live = Probe::spawn(None);
+
+    // No --addr/--connect/--session and no --schema: nothing dials out,
+    // so no invoke branch exists at all — `probe.echo` least of all,
+    // although the host answering it is right there.
+    let output = cli(&runtime, &["recipe", "schema"]);
+    assert!(
+        output.status.success(),
+        "offline schema failed: {}",
+        stderr(&output)
+    );
+    let schema: Value = serde_json::from_str(&stdout(&output)).expect("schema json");
+    assert!(
+        schema_invoke_names(&schema).is_empty(),
+        "an invokeless registry replaces the generic branch with nothing: {}",
+        schema_invoke_names(&schema).join(", ")
+    );
+}
+
+#[test]
+fn schema_reads_the_live_table_when_addr_is_supplied() {
+    let runtime = RuntimeRoot::new();
+    let live = Probe::spawn(None);
+
+    // The host's own table is the whole source: `probe.echo` is in no
+    // schema file anywhere, so only a live read can grow its branch.
+    let output = cli(
+        &runtime,
+        &["--addr", live.addr.as_str(), "recipe", "schema"],
+    );
+    assert!(
+        output.status.success(),
+        "live schema failed: {}",
+        stderr(&output)
+    );
+    let schema: Value = serde_json::from_str(&stdout(&output)).expect("schema json");
+    let names = schema_invoke_names(&schema);
+    assert!(
+        names.contains(&PROBE_NAME),
+        "the live-only probe must be a branch: {}",
+        names.join(", ")
+    );
+    let probe = schema["$defs"]["step"]["oneOf"]
+        .as_array()
+        .expect("step variants")
+        .iter()
+        .find(|branch| branch["properties"]["name"]["const"] == PROBE_NAME)
+        .expect("probe.echo branch");
+    assert_eq!(
+        probe["properties"]["args"]["required"],
+        serde_json::json!(["note"]),
+        "the live table's required arg is the branch's: {probe}"
+    );
+    assert_eq!(
+        probe["properties"]["args"]["properties"]["note"]["type"],
+        serde_json::json!("string"),
+        "{probe}"
+    );
+}
+
+#[test]
+fn schema_takes_invoke_metadata_from_schema_files() {
+    let runtime = RuntimeRoot::new();
+    let todo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/schemas/todo.json")
+        .canonicalize()
+        .expect("the workspace has examples/schemas/todo.json");
+
+    // Offline, the exported schema file is the invoke metadata source.
+    let output = cli(
+        &runtime,
+        &[
+            "recipe",
+            "schema",
+            "--schema",
+            todo.to_str().expect("utf-8 path"),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "file schema failed: {}",
+        stderr(&output)
+    );
+    let schema: Value = serde_json::from_str(&stdout(&output)).expect("schema json");
+    let names = schema_invoke_names(&schema);
+    for expected in ["todo.add", "todo.toggle", "todo.list"] {
+        assert!(
+            names.contains(&expected),
+            "{expected} must be a branch: {}",
+            names.join(", ")
+        );
+    }
+    assert!(
+        !names.contains(&PROBE_NAME),
+        "the live-only probe is in no file: {}",
+        names.join(", ")
+    );
+}
+
+#[test]
+fn ambient_target_env_vars_do_not_turn_schema_into_a_dial_out() {
+    let runtime = RuntimeRoot::new();
+
+    // GPUI_AGENT_ADDR/CONNECT/SESSION are ambient shell state, sometimes
+    // stale. Pointing them at a dead port, a missing app and a missing
+    // session, `recipe schema` stays offline exactly like validate: no
+    // dial-out, no failure, files only.
+    let output = Command::new(env!("CARGO_BIN_EXE_gpui-agent"))
+        .args(["recipe", "schema"])
+        .env("GPUI_AGENT_RUNTIME_DIR", runtime.path())
+        .env("GPUI_AGENT_ADDR", "127.0.0.1:9")
+        .env("GPUI_AGENT_CONNECT", "missing-app")
+        .env("GPUI_AGENT_SESSION", "missing")
+        .env_remove("GPUI_AGENT_TOKEN")
+        .env_remove("GPUI_AGENT_SCHEMA")
+        .env_remove("GPUI_AGENT_ALLOW_REMOTE")
+        .output()
+        .expect("spawn gpui-agent");
+    assert!(
+        output.status.success(),
+        "ambient env must not dial out: {}",
+        stderr(&output)
+    );
+    let schema: Value = serde_json::from_str(&stdout(&output)).expect("schema json");
+    assert!(
+        schema_invoke_names(&schema).is_empty(),
+        "offline without files, no invoke branches: {}",
+        schema_invoke_names(&schema).join(", ")
+    );
+}
