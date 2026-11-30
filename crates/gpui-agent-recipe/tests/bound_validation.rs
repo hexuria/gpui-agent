@@ -611,6 +611,71 @@ fn step_node_refs_skip_deep_validation_before_and_after_binding() {
 }
 
 #[test]
+fn escaped_step_node_text_is_literal_and_validated_after_escape_collapses() {
+    // The embedded schema accepts exactly the source spelling `$$find.node`
+    // but not the one-dollar text substitution produces. This makes the
+    // bound pass prove it is validating the post-escape literal rather than
+    // skipping it as a runtime node reference.
+    let mut schema = node_ref_schema();
+    schema["schemas"][0]["args"]["meta"]["schema"]["properties"]["node"]["pattern"] =
+        json!(r"^\$\$find\.node$");
+    let registry = registry_with_schema(&schema);
+    let recipe = node_ref_recipe(&json!({"meta": {"node": "$$find.node"}}));
+
+    validate_recipe(&recipe, &registry)
+        .expect("the escaped source spelling satisfies the schema before binding");
+    let err = compile_plan(&recipe, &BTreeMap::new(), &registry).unwrap_err();
+    assert_eq!(err.code, RecipeErrorCode::InvalidArgs, "{err}");
+    assert!(
+        err.to_string().contains("fails its JSON Schema"),
+        "the collapsed literal must be validated, not mistaken for a runtime reference: {err}"
+    );
+}
+
+#[test]
+fn param_text_that_looks_like_a_step_node_ref_is_literal_after_binding() {
+    let registry = registry_with_schema(&node_ref_schema());
+
+    // A `--set` value is user data. It is inserted after the reference
+    // marker decision, so it is never runtime-substituted even when it is
+    // spelled exactly like `$find.node`; the embedded schema must see it.
+    let recipe = Recipe::from_json(
+        &json!({
+            "name": "save",
+            "params": ["nodeval"],
+            "steps": [{
+                "id": "save", "op": "invoke", "name": "x.save",
+                "args": {"meta": {"node": "$nodeval"}},
+            }],
+        })
+        .to_string(),
+    )
+    .expect("recipe fixture parses");
+    validate_recipe(&recipe, &registry).expect("the unbound param defers deep validation");
+    let err = compile_plan(&recipe, &set(&[("nodeval", "$find.node")]), &registry).unwrap_err();
+    assert_eq!(err.code, RecipeErrorCode::InvalidArgs, "{err}");
+    assert!(err.to_string().contains("fails its JSON Schema"), "{err}");
+
+    // A param default is the same user data path: no marker means no
+    // runtime substitution, so the literal default is validated too.
+    let recipe = Recipe::from_json(
+        &json!({
+            "name": "save",
+            "params": [{"name": "nodeval", "default": "$find.node"}],
+            "steps": [{
+                "id": "save", "op": "invoke", "name": "x.save",
+                "args": {"meta": {"node": "$nodeval"}},
+            }],
+        })
+        .to_string(),
+    )
+    .expect("recipe fixture parses");
+    let err = compile_plan(&recipe, &BTreeMap::new(), &registry).unwrap_err();
+    assert_eq!(err.code, RecipeErrorCode::InvalidArgs, "{err}");
+    assert!(err.to_string().contains("fails its JSON Schema"), "{err}");
+}
+
+#[test]
 fn schema_files_without_embedded_schemas_keep_the_old_shallow_behavior() {
     let schema = json!({
         "schemas": [{

@@ -1419,16 +1419,23 @@ pub(crate) fn check_invoke_args(
             continue;
         }
         if let Some(embedded) = &spec.schema {
-            // A `$step.node` reference is runtime-dynamic in both
-            // spellings: unmarked as the author wrote it, marker-prefixed
-            // after param substitution rewrote it. The runner binds it
+            // Before binding, an unmarked `$step.node` is the author's
+            // runtime-dynamic spelling. After binding, only the
+            // marker-prefixed form is dynamic: escaped text and `--set`
+            // values that merely look like `$step.node` are literal user
+            // data the runner will not substitute. The runner binds real
             // only once the referenced step has executed — after every
             // validation pass — so deep validation skips the value rather
             // than rejecting the reference text as schema-shaped data.
             // The outer type check above still ran: substitution is
             // textual, so the reference can only ever stand inside a
             // string.
-            if value_has_step_node_ref(value) {
+            let runtime_dynamic = if bound {
+                value_has_marked_step_node_ref(value)
+            } else {
+                value_has_step_node_ref(value)
+            };
+            if runtime_dynamic {
                 continue;
             }
             // Registered schemas carry the compiled validator in their
@@ -1673,6 +1680,21 @@ fn value_has_step_node_ref(value: &Value) -> bool {
         }
         Value::Array(items) => items.iter().any(value_has_step_node_ref),
         Value::Object(map) => map.values().any(value_has_step_node_ref),
+        _ => false,
+    }
+}
+
+/// True when any string inside `value` carries the private step-node
+/// marker. After params are bound this is the only runtime-dynamic
+/// spelling: genuine references were marked before substitution, while
+/// an escaped `$$step.node` collapsed to literal `$step.node` and a
+/// `--set` value containing that text is user data the runner will not
+/// substitute.
+fn value_has_marked_step_node_ref(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains(STEP_NODE_REF_MARKER),
+        Value::Array(items) => items.iter().any(value_has_marked_step_node_ref),
+        Value::Object(map) => map.values().any(value_has_marked_step_node_ref),
         _ => false,
     }
 }
@@ -4145,11 +4167,12 @@ assert todo-item-1 name=$title checked=false
         assert!(err.contains("invalid embedded JSON Schema"), "{err}");
     }
 
-    /// `$step.node` references are runtime-dynamic in both spellings:
-    /// deep validation skips the values containing them instead of
-    /// rejecting the reference text, in the unbound and the bound check.
+    /// Before binding, `$step.node` is the author's runtime-dynamic
+    /// spelling and deep validation skips it. After binding, real references
+    /// carry the private marker; unmarked text that merely looks like one is
+    /// literal user data and must still satisfy the embedded schema.
     #[test]
-    fn step_node_refs_skip_deep_validation_in_both_spellings() {
+    fn step_node_refs_skip_deep_validation_only_when_runtime_dynamic() {
         let schema: OpSchema = serde_json::from_value(json!({
             "name": "x.save",
             "kind": "invoke",
@@ -4171,13 +4194,29 @@ assert todo-item-1 name=$title checked=false
             },
         }))
         .unwrap();
-        // The literal reference text violates the patterns — `$` and the
-        // marker are not in `[a-z0-9-]` — so anything but a skip fails.
+
+        // Unmarked references are dynamic in the source pass: binding may
+        // mark them before the runner substitutes them. After binding the
+        // same unmarked spelling is literal data (escaped text or a `--set`
+        // value) and no longer earns the skip.
         for value in [
             json!({"meta": {"node": "$find.node"}}),
             json!({"meta": {"node": "${find}.node"}}),
-            json!({"meta": {"node": format!("{STEP_NODE_REF_MARKER}$find.node")}}),
             json!({"tags": ["a", "$find.node"]}),
+        ] {
+            check_invoke_args(&schema, &value, false)
+                .unwrap_or_else(|err| panic!("{value} unbound must skip deep validation: {err}"));
+            let err = check_invoke_args(&schema, &value, true).unwrap_err();
+            assert!(
+                err.contains("fails its JSON Schema"),
+                "{value} bound must validate as literal data: {err}"
+            );
+        }
+
+        // The private marker is the one post-binding runtime-dynamic
+        // spelling, wherever it sits inside the value.
+        for value in [
+            json!({"meta": {"node": format!("{STEP_NODE_REF_MARKER}$find.node")}}),
             json!({"tags": [format!("prefix {STEP_NODE_REF_MARKER}$find.node")]}),
         ] {
             for bound in [false, true] {
@@ -4186,6 +4225,7 @@ assert todo-item-1 name=$title checked=false
                 });
             }
         }
+
         // A value without a reference is still deep-validated …
         let err =
             check_invoke_args(&schema, &json!({"meta": {"node": "HAS CAPS"}}), true).unwrap_err();
