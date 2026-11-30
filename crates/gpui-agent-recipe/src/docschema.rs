@@ -15,12 +15,12 @@
 //! rules — `"$$id"` is the literal text `$id`, yet it contains the
 //! shape of a placeholder — nor `$<step>.node` runtime references, so a
 //! string the pattern matches is accepted even in the few cases
-//! validation would later refuse it. The same applies to a placeholder
-//! nested inside an object or array arg: validation skips the embedded
-//! schema for the whole value, which no JSON Schema can express, so the
-//! generated schema applies it. The schema is an editor aid — one-
-//! directional soundness is the contract: what `recipe validate`
-//! accepts, the generated schema accepts.
+//! validation would later refuse it. A recursive generated probe mirrors
+//! validation's nested-placeholder escape hatch at the same level of
+//! approximation: a placeholder-shaped string anywhere inside an object or
+//! array relaxes the embedded schema for that value. The schema is an
+//! editor aid — one-directional soundness is the contract: what
+//! `recipe validate` accepts, the generated schema accepts.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -29,7 +29,7 @@ use serde_json::{Map, Value, json};
 
 use crate::error::{RecipeError, RecipeErrorCode, err};
 use crate::registry::Registry;
-use crate::schema::{ArgSchema, OpSchema, SchemaKind, compile_embedded_schema};
+use crate::schema::{ArgSchema, ArgType, OpSchema, SchemaKind, compile_embedded_schema};
 
 /// The crate's copy of `schemas/recipe.v1.schema.json`, embedded so the
 /// published crate carries it. A byte-equality test keeps the two
@@ -42,6 +42,18 @@ const BASE_RECIPE_SCHEMA_JSON: &str = include_str!("../schemas/recipe.v1.schema.
 /// and an editor aid accepts the approximation (see the module docs).
 const PARAM_PLACEHOLDER_PATTERN: &str = r"\$([A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})";
 
+/// The generated `$defs` entry detecting a placeholder-shaped string at
+/// any depth inside a value. Validation scans object and array arguments
+/// recursively and skips an embedded schema while such a value is still
+/// unbound; JSON Schema has no built-in deep-search keyword, so the probe
+/// uses recursive negation: an array/object matches when it is not the
+/// case that every contained value fails the probe. The string pattern is
+/// deliberately the same approximation as the top-level placeholder rule —
+/// it also matches `$step.node` text and escaped-looking text JSON Schema
+/// cannot model exactly — so embedded validation is relaxed rather than
+/// inventing false positives on runtime-dynamic values.
+const CONTAINS_PARAM_PLACEHOLDER_DEF: &str = "gpuiAgentContainsParamPlaceholder";
+
 /// The base recipe document schema (`schemas/recipe.v1.schema.json`) as
 /// a JSON value: the generic shape every per-app schema starts from.
 ///
@@ -53,6 +65,17 @@ const PARAM_PLACEHOLDER_PATTERN: &str = r"\$([A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][
 #[must_use]
 pub fn base_recipe_schema() -> Value {
     serde_json::from_str(BASE_RECIPE_SCHEMA_JSON).expect("the embedded base recipe schema is JSON")
+}
+
+/// True when an embedded-schema argument can hold a nested placeholder:
+/// object and array values obviously can, and `any` is unconstrained.
+/// Scalar arguments only need the top-level string alternative.
+fn uses_deep_placeholder_probe(spec: &ArgSchema) -> bool {
+    spec.schema.is_some()
+        && matches!(
+            ArgType::parse(&spec.ty),
+            Some(ArgType::Object | ArgType::Array | ArgType::Any)
+        )
 }
 
 /// Specialize `base` (ordinarily [`base_recipe_schema`]) for the invokes
@@ -82,6 +105,10 @@ pub fn base_recipe_schema() -> Value {
 ///   placeholder, because `"id": "$id"` is valid before binding. The
 ///   exception is a `string` argument without an embedded schema, which
 ///   already admits every string.
+/// - an object/array/`any` argument with an embedded schema also admits a
+///   value containing a placeholder-shaped string at any depth, because
+///   validation skips deep embedded validation until binding. A recursive
+///   probe generated in `$defs` mirrors that rule.
 /// - an embedded per-argument JSON Schema is reflected as it is, composed
 ///   with the top-level type in an `allOf` when both exist. Internal
 ///   `$ref` / `$dynamicRef` pointers would rebind to the recipe document
@@ -139,6 +166,39 @@ pub fn recipe_schema_for_registry(base: &Value, registry: &Registry) -> Result<V
         branches.push(invoke_branch(&generic, schema)?);
     }
     one_of.splice(generic_index..=generic_index, branches);
+    if registry.iter().any(|schema| {
+        matches!(schema.kind, SchemaKind::Invoke)
+            && schema
+                .args
+                .iter()
+                .flatten()
+                .any(|(_, spec)| uses_deep_placeholder_probe(spec))
+    }) {
+        let defs = out
+            .pointer_mut("/$defs")
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| invalid("lacks an object $defs"))?;
+        let probe_ref = format!("#/$defs/{CONTAINS_PARAM_PLACEHOLDER_DEF}");
+        defs.insert(
+            CONTAINS_PARAM_PLACEHOLDER_DEF.into(),
+            json!({
+                "anyOf": [
+                    {
+                        "type": "string",
+                        "pattern": PARAM_PLACEHOLDER_PATTERN,
+                    },
+                    {
+                        "type": "array",
+                        "not": {"items": {"not": {"$ref": probe_ref}}},
+                    },
+                    {
+                        "type": "object",
+                        "not": {"additionalProperties": {"not": {"$ref": probe_ref}}},
+                    },
+                ],
+            }),
+        );
+    }
     if let Err(error) = compile_embedded_schema(&out) {
         return Err(err(
             RecipeErrorCode::InvalidSchema,
@@ -203,19 +263,7 @@ fn invoke_branch(generic: &Value, schema: &OpSchema) -> Result<Value, RecipeErro
 /// The union of the schema's `required` list and the argument specs
 /// marked required — the same union [`crate::validate_recipe`] enforces.
 fn required_args(schema: &OpSchema) -> BTreeSet<String> {
-    schema
-        .required
-        .iter()
-        .cloned()
-        .chain(
-            schema
-                .args
-                .iter()
-                .flatten()
-                .filter(|(_, spec)| spec.required)
-                .map(|(name, _)| name.clone()),
-        )
-        .collect()
+    schema.required_args().map(str::to_owned).collect()
 }
 
 /// The JSON Schema for one invoke branch's `args` value, mirroring what
@@ -275,19 +323,13 @@ fn args_value_schema(schema: &OpSchema) -> Value {
 /// embedded schema reflected, and — where a string would otherwise be
 /// refused — the `$param` placeholder alternative validation grants.
 fn arg_value_schema(op_name: &str, arg_name: &str, spec: &ArgSchema) -> Value {
-    let type_schema: Option<Value> = match spec.ty.as_str() {
-        "string" => Some(json!({"type": "string"})),
-        "number" => Some(json!({"type": "number"})),
-        "integer" => Some(json!({"type": "integer"})),
-        "bool" | "boolean" => Some(json!({"type": "boolean"})),
-        "object" => Some(json!({"type": "object"})),
-        "array" => Some(json!({"type": "array"})),
+    let type_schema: Option<Value> = match ArgType::parse(&spec.ty) {
         // `any` constrains nothing, so there is no type schema to compose.
-        "any" => None,
+        Some(ty) => ty.json_schema_type().map(|name| json!({"type": name})),
         // `OpSchema::validate` refuses unknown spellings before a schema
         // reaches the registry. Fail closed here too, exactly as
         // validation's type check does: nothing passes but a placeholder.
-        _ => Some(json!(false)),
+        None => Some(json!(false)),
     };
     let mut parts = Vec::new();
     if let Some(type_schema) = type_schema {
@@ -307,16 +349,28 @@ fn arg_value_schema(op_name: &str, arg_name: &str, spec: &ArgSchema) -> Value {
         // Every string passes the type check, placeholders included.
         return composed;
     }
-    json!({
-        "anyOf": [
-            composed,
-            {
-                "type": "string",
-                "pattern": PARAM_PLACEHOLDER_PATTERN,
-                "description": "A string holding a $param placeholder, bound before validation.",
-            },
-        ],
-    })
+    let mut alternatives = vec![
+        composed,
+        json!({
+            "type": "string",
+            "pattern": PARAM_PLACEHOLDER_PATTERN,
+            "description": "A string holding a $param placeholder, bound before validation.",
+        }),
+    ];
+    if uses_deep_placeholder_probe(spec) {
+        // Validation scans recursively: one unbound placeholder anywhere in
+        // an object/array skips the embedded schema for the whole value,
+        // while the outer top-level type still applies. Mirror that escape
+        // hatch so the editor schema does not reject runtime-dynamic values
+        // validation explicitly accepts before binding.
+        let probe = json!({"$ref": format!("#/$defs/{CONTAINS_PARAM_PLACEHOLDER_DEF}")});
+        let deep = match ArgType::parse(&spec.ty).and_then(ArgType::json_schema_type) {
+            Some(name) => json!({"allOf": [{"type": name}, probe]}),
+            None => probe,
+        };
+        alternatives.push(deep);
+    }
+    json!({ "anyOf": alternatives })
 }
 
 /// `schema` as embedded inside the generated document. Boolean schemas

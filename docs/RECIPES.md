@@ -510,15 +510,17 @@ alone. Each branch:
 
 The generated schema is compiled offline before it is printed; embedded
 argument schemas that use internal `$ref` / `$dynamicRef` pointers keep
-their meaning through a preserved or generated deterministic `$id`. It
-stays an editor aid, not the validator. Unknown `needs`, cycles,
-undeclared or unused params, `$$` escaping, `$<step>.node` runtime
-references, and placeholders nested inside object or array arguments are
-all things a JSON Schema cannot state exactly, so `recipe validate`
-remains the authority. The one-directional contract, pinned by
-`crates/gpui-agent-recipe/tests/schema_parity.rs` against the generated
-todo schema: what `recipe validate` accepts, the generated schema
-accepts.
+their meaning through a preserved or generated deterministic `$id`. When
+an embedded object or array argument holds a placeholder-shaped string at
+any depth, a recursive generated probe relaxes the embedded schema for
+that value, mirroring validation's unbound-value rule. It stays an editor
+aid, not the validator. Unknown `needs`, cycles, undeclared or unused
+params, and the exact `$$` escaping and `$<step>.node` runtime-reference
+rules are all things a JSON Schema cannot state exactly, so
+`recipe validate` remains the authority. The one-directional contract,
+pinned by `crates/gpui-agent-recipe/tests/schema_parity.rs` against the
+generated todo schema: what `recipe validate` accepts, the generated
+schema accepts.
 
 ### Confirmation
 

@@ -236,6 +236,66 @@ pub(crate) const SUPPORTED_ARG_TYPES: &[&str] = &[
     "string", "number", "integer", "bool", "boolean", "object", "array", "any",
 ];
 
+/// The canonical meaning of one supported argument type spelling. The
+/// public schema metadata keeps its original string (`bool` stays `bool`,
+/// not `boolean`); this internal enum keeps every consumer from reparsing
+/// — and potentially disagreeing about — the accepted spellings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ArgType {
+    String,
+    Number,
+    Integer,
+    Boolean,
+    Object,
+    Array,
+    Any,
+}
+
+impl ArgType {
+    /// Parse a supported spelling, canonicalizing `bool` and `boolean` to
+    /// the one boolean meaning. Unknown spellings are schema errors.
+    pub(crate) fn parse(spelling: &str) -> Option<Self> {
+        match spelling {
+            "string" => Some(Self::String),
+            "number" => Some(Self::Number),
+            "integer" => Some(Self::Integer),
+            "bool" | "boolean" => Some(Self::Boolean),
+            "object" => Some(Self::Object),
+            "array" => Some(Self::Array),
+            "any" => Some(Self::Any),
+            _ => None,
+        }
+    }
+
+    /// True when `value` satisfies this top-level type. `integer` means a
+    /// JSON integer literal, not a floating-point value such as `1.0`.
+    pub(crate) fn accepts(self, value: &serde_json::Value) -> bool {
+        match self {
+            Self::String => value.is_string(),
+            Self::Number => value.is_number(),
+            Self::Integer => value.is_i64() || value.is_u64(),
+            Self::Boolean => value.is_boolean(),
+            Self::Object => value.is_object(),
+            Self::Array => value.is_array(),
+            Self::Any => true,
+        }
+    }
+
+    /// The JSON Schema type keyword for this type, except `any`, which
+    /// constrains nothing and therefore has no keyword to emit.
+    pub(crate) fn json_schema_type(self) -> Option<&'static str> {
+        match self {
+            Self::String => Some("string"),
+            Self::Number => Some("number"),
+            Self::Integer => Some("integer"),
+            Self::Boolean => Some("boolean"),
+            Self::Object => Some("object"),
+            Self::Array => Some("array"),
+            Self::Any => None,
+        }
+    }
+}
+
 /// Backtracking steps one embedded `pattern`/`patternProperties` match
 /// may take before the match is undecided (and validation errors when
 /// the outcome depends on it). JSON Schema patterns are full regexes on
@@ -293,6 +353,19 @@ impl OpSchema {
         self.args.as_ref()?.get(name)
     }
 
+    /// Every required argument name: the legacy `required` list unioned
+    /// with the argument specs marked required. Iterating the union here
+    /// keeps validation and schema generation from drifting apart.
+    pub(crate) fn required_args(&self) -> impl Iterator<Item = &str> {
+        self.required.iter().map(String::as_str).chain(
+            self.args
+                .iter()
+                .flatten()
+                .filter(|(_, spec)| spec.required)
+                .map(|(name, _)| name.as_str()),
+        )
+    }
+
     /// A schema with only its name, kind and description: no declared
     /// effects (treated as Write), args not listed, not idempotent, not
     /// verified.
@@ -337,7 +410,7 @@ impl OpSchema {
             ));
         }
         for (arg_name, spec) in self.args.iter().flatten() {
-            if !SUPPORTED_ARG_TYPES.contains(&spec.ty.as_str()) {
+            if ArgType::parse(&spec.ty).is_none() {
                 return Err(err(
                     RecipeErrorCode::InvalidSchema,
                     format!(

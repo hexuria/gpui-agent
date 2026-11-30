@@ -29,10 +29,12 @@ The release also adds public invoke types rather than changing existing ones: `g
   base schema is embedded in the crate (a test keeps it byte-identical to the workspace file) so the
   published binary carries it. Generation compiles the schema offline before printing, and embedded
   argument schemas using internal `$ref`/`$dynamicRef` keep their resource semantics through a
-  preserved or generated deterministic `urn:` `$id`. The generated schema stays an editor aid:
-  `$$` escaping, `$<step>.node` references, nested placeholders, unknown `needs`, cycles and param
-  usage remain `recipe validate`'s job, and the one-directional contract (what validation accepts,
-  the schema accepts) is pinned by the document-level parity test against the generated todo schema.
+  preserved or generated deterministic `urn:` `$id`. A recursive generated probe mirrors validation's
+  nested-placeholder escape hatch for embedded object/array arguments. The generated schema stays an
+  editor aid: exact `$$` escaping and `$<step>.node` reference rules, unknown `needs`, cycles and
+  param usage remain `recipe validate`'s job, and the one-directional contract (what validation
+  accepts, the schema accepts) is pinned by the document-level parity test against the generated todo
+  schema.
 
 - **Host-declared invoke tables.** A host declares each invoke once — name, description, effects,
   argument specs — in `AgentHost::invokes`, and everything reads the one table: the read-only

@@ -178,6 +178,59 @@ fn internal_refs_survive_embedding_and_existing_ids_are_kept() {
 }
 
 #[test]
+fn nested_placeholders_relax_embedded_validation_like_validate() {
+    let mut args = BTreeMap::new();
+    args.insert(
+        "meta".into(),
+        ArgSchema::new("object").with_schema(json!({
+            "type": "object",
+            "properties": {"owner": {"type": "integer"}},
+            "required": ["owner"],
+            "additionalProperties": false,
+        })),
+    );
+    let generated = generated([invoke_schema("x.save", Some(args), &[])]);
+    let document = |owner: Value, extra: Option<Value>, params: &[&str]| {
+        let mut meta = json!({"owner": owner});
+        if let Some(extra) = extra {
+            meta["extra"] = extra;
+        }
+        json!({
+            "name": "r",
+            "params": params,
+            "steps": [{"id": "a", "op": "invoke", "name": "x.save", "args": {"meta": meta}}],
+        })
+    };
+
+    // Without a placeholder the embedded schema keeps its force.
+    let (schema, validate) = verdicts(&generated, &document(json!(1), None, &[]));
+    assert!(schema && validate);
+    let invalid = document(json!("not a placeholder"), None, &[]);
+    let (schema, validate) = verdicts(&generated, &invalid);
+    assert!(!schema && !validate, "{invalid}");
+
+    // A nested placeholder makes validation skip the embedded schema until
+    // binding. The generated recursive probe must accept the same shape
+    // rather than turning a valid unbound recipe into an editor error.
+    let dynamic = document(json!("$owner"), None, &["owner"]);
+    let (schema, validate) = verdicts(&generated, &dynamic);
+    assert!(
+        schema && validate,
+        "schema {schema}, validate {validate}: {dynamic}"
+    );
+
+    // The probe is genuinely recursive: validation scans arbitrary nested
+    // object/array positions too, even positions the closed embedded schema
+    // would otherwise reject while unbound.
+    let deeply_dynamic = document(json!(1), Some(json!({"nested": ["$owner"]})), &["owner"]);
+    let (schema, validate) = verdicts(&generated, &deeply_dynamic);
+    assert!(
+        schema && validate,
+        "schema {schema}, validate {validate}: {deeply_dynamic}"
+    );
+}
+
+#[test]
 fn boolean_embedded_schemas_embed_unchanged() {
     let mut args = BTreeMap::new();
     args.insert(
