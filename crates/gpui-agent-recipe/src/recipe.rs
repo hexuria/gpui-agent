@@ -697,10 +697,39 @@ fn value_strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
 }
 
 fn without_step_node_refs(input: &str, step_ids: &BTreeSet<String>) -> String {
-    let mut out = input.to_string();
-    for id in step_ids {
-        out = out.replace(&format!("${id}.node"), "");
-        out = out.replace(&format!("${{{id}}}.node"), "");
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // Preserve the escape pair exactly: the placeholder scanner will
+        // skip it as literal text, and the reference parser must not look
+        // through the first dollar at the second one.
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'$') {
+            out.push_str("$$");
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$'
+            && let Some((name, next)) = parse_placeholder_bytes(bytes, i)
+            && bytes[next..].starts_with(b".node")
+        {
+            let after = next + ".node".len();
+            if !node_suffix_continues_ident(bytes, after)
+                && (step_ids.is_empty() || step_ids.contains(name))
+            {
+                // Remove only a syntactically complete reference. A suffix
+                // such as `$find.nodesuffix` is the placeholder `$find`
+                // followed by ordinary text, not a reference to `find`.
+                i = after;
+                continue;
+            }
+        }
+        let ch = input[i..]
+            .chars()
+            .next()
+            .expect("byte index is a char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -1424,7 +1453,7 @@ pub(crate) fn check_invoke_args(
             // marker-prefixed form is dynamic: escaped text and `--set`
             // values that merely look like `$step.node` are literal user
             // data the runner will not substitute. The runner binds real
-            // only once the referenced step has executed — after every
+            // references only once the referenced step has executed — after every
             // validation pass — so deep validation skips the value rather
             // than rejecting the reference text as schema-shaped data.
             // The outer type check above still ran: substitution is
@@ -1454,9 +1483,10 @@ pub(crate) fn check_invoke_args(
             };
             if let Err(error) = validator.validate(value) {
                 return Err(format!(
-                    "invoke `{}` arg `{name}` fails its JSON Schema at `{}`: {error}",
+                    "invoke `{}` arg `{name}` fails its JSON Schema at `{}`: {}",
                     schema.name,
-                    error.instance_path()
+                    error.instance_path(),
+                    error.masked()
                 ));
             }
         }
@@ -4165,6 +4195,36 @@ assert todo-item-1 name=$title checked=false
         .unwrap();
         let err = check_invoke_args(&broken, &json!({"rows": [1]}), true).unwrap_err();
         assert!(err.contains("invalid embedded JSON Schema"), "{err}");
+    }
+
+    #[test]
+    fn node_ref_suffixes_and_escapes_keep_their_placeholder_meaning() {
+        // `$find.nodesuffix` is not a node reference: the identifier
+        // continuation means `$find` remains an ordinary placeholder and
+        // must be declared as a param. A blind string replacement would
+        // delete `$find.node` and misreport the remainder as `$suffix`.
+        let json = r#"{"name":"x","steps":[
+            {"id":"find","op":"scroll_until","target":"list","until":"row","dy":1},
+            {"id":"write","op":"type","target":"field","text":"$find.nodesuffix"}
+        ]}"#;
+        assert_eq!(code(json), RecipeErrorCode::InvalidParam);
+        let err = validate_recipe(&Recipe::from_json(json).unwrap(), &todo_registry()).unwrap_err();
+        assert!(err.to_string().contains("$find"), "{err}");
+        assert!(!err.to_string().contains("$suffix"), "{err}");
+
+        // Escaping makes the whole spelling literal, so no `$find` param is
+        // required; after binding exactly one dollar survives.
+        let json = r#"{"name":"x","steps":[
+            {"id":"find","op":"scroll_until","target":"list","until":"row","dy":1},
+            {"id":"write","op":"type","target":"field","text":"$$find.nodesuffix"}
+        ]}"#;
+        let recipe = Recipe::from_json(json).unwrap();
+        validate_recipe(&recipe, &todo_registry()).unwrap();
+        let bound = apply_params(&recipe, &BTreeMap::new()).unwrap();
+        let Op::Type { text, .. } = &bound.steps[1].op else {
+            panic!("type")
+        };
+        assert_eq!(text, "$find.nodesuffix");
     }
 
     /// Before binding, `$step.node` is the author's runtime-dynamic

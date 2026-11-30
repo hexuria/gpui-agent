@@ -151,20 +151,29 @@ fn issue_116_rows_meta_tags_example_deep_validates_after_the_type_typo_is_fixed(
     assert_eq!(err.code, RecipeErrorCode::InvalidArgs, "{err}");
     assert!(err.to_string().contains("must be array"), "{err}");
 
-    // The third row is the one that used to pass: bad array items, bad
-    // object contents, bad tag types, and a value for `weird`. Correcting
-    // only the `strng` typo to `any` makes the embedded schemas reject it.
-    let deep_bad = recipe_to_x_save(&json!({
-        "rows": [1, "x", null, {"id": "not-an-int"}],
-        "meta": {"owner": [1, 2]},
-        "tags": [1, 2, 3],
-        "weird": 5,
-    }));
-    let err = validate_recipe(&deep_bad, &registry).unwrap_err();
-    assert_eq!(err.code, RecipeErrorCode::InvalidArgs, "{err}");
-    let text = err.to_string();
-    assert!(text.contains("fails its JSON Schema"), "{text}");
-    assert!(text.contains("meta"), "{text}");
+    // The third row is the one that used to pass. Correcting only the
+    // `strng` typo to `any` makes each embedded schema reject its own bad
+    // nested contents. Keep the cases separate: validation stops at the
+    // first bad arg, so one combined value cannot pin them all.
+    for (args, arg) in [
+        (
+            json!({"rows": [1, "x", null, {"id": "not-an-int"}]}),
+            "rows",
+        ),
+        (json!({"meta": {"owner": [1, 2]}}), "meta"),
+        (json!({"tags": [1, 2, 3]}), "tags"),
+    ] {
+        let deep_bad = recipe_to_x_save(&args);
+        let err = validate_recipe(&deep_bad, &registry).unwrap_err();
+        assert_eq!(err.code, RecipeErrorCode::InvalidArgs, "{err}");
+        let text = err.to_string();
+        assert!(text.contains("fails its JSON Schema"), "{text}");
+        assert!(text.contains(arg), "{text}");
+    }
+
+    // The optional misspelled arg, corrected to `any`, still accepts a
+    // value: `any` is shallow metadata with no embedded schema here.
+    validate_recipe(&recipe_to_x_save(&json!({"weird": 5})), &registry).unwrap();
 }
 
 #[test]
@@ -673,6 +682,19 @@ fn param_text_that_looks_like_a_step_node_ref_is_literal_after_binding() {
     let err = compile_plan(&recipe, &BTreeMap::new(), &registry).unwrap_err();
     assert_eq!(err.code, RecipeErrorCode::InvalidArgs, "{err}");
     assert!(err.to_string().contains("fails its JSON Schema"), "{err}");
+}
+
+#[test]
+fn embedded_schema_failures_mask_instance_values() {
+    let registry = registry_with_schema(&node_ref_schema());
+    let recipe = node_ref_recipe(&json!({"meta": {"node": "SECRET-PASSWORD"}}));
+    let err = validate_recipe(&recipe, &registry).unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("fails its JSON Schema"), "{text}");
+    assert!(
+        !text.contains("SECRET-PASSWORD"),
+        "validation diagnostics must not copy argument values into CLI/MCP errors: {text}"
+    );
 }
 
 #[test]

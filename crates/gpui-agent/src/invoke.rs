@@ -147,9 +147,17 @@ pub struct InvokeArg {
     #[serde(
         default,
         deserialize_with = "embedded_schema",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "schema_absent_or_null"
     )]
     pub schema: Option<serde_json::Value>,
+}
+
+#[expect(
+    clippy::ref_option,
+    reason = "serde's skip_serializing_if hook receives the whole Option field"
+)]
+fn schema_absent_or_null(schema: &Option<serde_json::Value>) -> bool {
+    !matches!(schema, Some(value) if !value.is_null())
 }
 
 /// `schema` when the wire writes it: a JSON Schema, never `null`. Left
@@ -197,7 +205,7 @@ impl InvokeArg {
     /// applied by the live pre-dispatch gate.
     #[must_use]
     pub fn with_schema(mut self, schema: serde_json::Value) -> Self {
-        self.schema = Some(schema);
+        self.schema = (!schema.is_null()).then_some(schema);
         self
     }
 }
@@ -372,7 +380,27 @@ pub fn check_invoke_args<'a>(
 
 /// The `invokes` op's `result` payload: `{"invokes": […]}`.
 pub fn invoke_table_json(table: &[InvokeSpec]) -> serde_json::Value {
-    serde_json::json!({ "invokes": table })
+    canonical_json(serde_json::json!({ "invokes": table }))
+}
+
+/// Reinsert object keys in sorted order so the wire bytes do not depend on
+/// whether some unrelated dependency enabled `serde_json`'s `preserve_order`
+/// feature in this build. JSON object order is semantically irrelevant, but
+/// the protocol's golden bytes are deliberately stable.
+fn canonical_json(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(canonical_json).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let entries: std::collections::BTreeMap<_, _> = map
+                .into_iter()
+                .map(|(key, value)| (key, canonical_json(value)))
+                .collect();
+            serde_json::Value::Object(entries.into_iter().collect())
+        }
+        scalar => scalar,
+    }
 }
 
 #[cfg(test)]
@@ -408,6 +436,22 @@ mod tests {
         );
         let back: InvokeSpec = serde_json::from_value(json).unwrap();
         assert_eq!(back, spec);
+    }
+
+    #[test]
+    fn null_embedded_schemas_normalize_to_absent_on_construction_and_output() {
+        let arg =
+            InvokeArg::required("meta", InvokeArgType::Object).with_schema(serde_json::Value::Null);
+        assert_eq!(arg.schema, None);
+        let json = serde_json::to_value(&arg).unwrap();
+        assert!(!json.as_object().unwrap().contains_key("schema"), "{json}");
+
+        // Even a public-field mutation cannot put the rejected `null`
+        // spelling onto the wire; serialization treats it as absent.
+        let mut arg = InvokeArg::required("meta", InvokeArgType::Object);
+        arg.schema = Some(serde_json::Value::Null);
+        let json = serde_json::to_value(&arg).unwrap();
+        assert!(!json.as_object().unwrap().contains_key("schema"), "{json}");
     }
 
     #[test]

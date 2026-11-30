@@ -127,7 +127,7 @@ pub struct ArgSchema {
     #[serde(
         default,
         deserialize_with = "embedded_schema",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "schema_absent_or_null"
     )]
     pub schema: Option<serde_json::Value>,
     /// The compiled form of `schema`, populated when the schema enters a
@@ -139,6 +139,14 @@ pub struct ArgSchema {
     /// simply compiles at check time instead.
     #[serde(skip)]
     pub(crate) compiled: Option<(serde_json::Value, Arc<jsonschema::Validator>)>,
+}
+
+#[expect(
+    clippy::ref_option,
+    reason = "serde's skip_serializing_if hook receives the whole Option field"
+)]
+fn schema_absent_or_null(schema: &Option<serde_json::Value>) -> bool {
+    !matches!(schema, Some(value) if !value.is_null())
 }
 
 /// `schema` when the file writes it: a JSON Schema, never `null`. Left
@@ -191,7 +199,7 @@ impl ArgSchema {
     /// Attach a standard JSON Schema for what is inside the arg.
     #[must_use]
     pub fn with_schema(mut self, schema: serde_json::Value) -> Self {
-        self.schema = Some(schema);
+        self.schema = (!schema.is_null()).then_some(schema);
         self.compiled = None;
         self
     }
@@ -529,6 +537,21 @@ mod tests {
         }))
         .unwrap_err();
         assert!(err.to_string().contains("not null"), "{err}");
+
+        // Builders normalize the same non-schema spelling to absent, and
+        // serialization refuses to emit it even after public-field mutation.
+        let arg = ArgSchema::new("string").with_schema(serde_json::Value::Null);
+        assert_eq!(arg.schema, None);
+        let mut arg = ArgSchema::new("string");
+        arg.schema = Some(serde_json::Value::Null);
+        assert!(
+            !serde_json::to_value(&arg)
+                .expect("serializes")
+                .as_object()
+                .expect("object")
+                .contains_key("schema"),
+            "a null schema must serialize as absent"
+        );
 
         // Boolean schemas remain valid JSON Schemas.
         for value in [serde_json::json!(true), serde_json::json!(false)] {

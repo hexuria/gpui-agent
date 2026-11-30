@@ -904,11 +904,7 @@ fn substitute_step_node_refs_in_text(
             for (plain, braced, replacement) in &replacements {
                 for form in [plain, braced] {
                     let end = reference + form.len();
-                    if input[reference..].starts_with(form.as_str())
-                        && !bytes
-                            .get(end)
-                            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-                    {
+                    if input[reference..].starts_with(form.as_str()) {
                         out.push_str(replacement);
                         i = end;
                         substituted = true;
@@ -1714,6 +1710,47 @@ mod tests {
             ),
             "row-42"
         );
+
+        // Param expansion can glue text directly onto a marked reference
+        // (`$find.node$tail` with `tail=x`). The marker is proof that the
+        // pre-expansion reference ended exactly after `.node`, so the
+        // runtime consumes that form even though `x` is identifier text.
+        let op = Op::click(format!("{STEP_NODE_REF_MARKER}$find.nodex"));
+        let substituted = substitute_step_nodes(&op, &nodes, &allowed).unwrap();
+        let Op::Click { target, .. } = substituted else {
+            panic!("click");
+        };
+        assert_eq!(target, "row-42x");
+    }
+
+    #[test]
+    fn param_text_glued_to_a_node_ref_still_substitutes_the_reference() {
+        let recipe = crate::Recipe::from_json(
+            r#"{"name":"x","params":["tail"],"steps":[
+              {"id":"find","op":"scroll_until","target":"list","until":"row","dy":1},
+              {"id":"write","op":"type","target":"$find.node$tail","text":"x"}
+            ]}"#,
+        )
+        .unwrap();
+        let plan = crate::compile_plan(
+            &recipe,
+            &BTreeMap::from([("tail".to_string(), "x".to_string())]),
+            &crate::todo_registry(),
+        )
+        .unwrap();
+        let step = plan.steps.iter().find(|step| step.id == "write").unwrap();
+        let Op::Type { target, .. } = &step.op else {
+            panic!("type")
+        };
+        assert_eq!(target, &format!("{STEP_NODE_REF_MARKER}$find.nodex"));
+
+        let nodes = BTreeMap::from([("find".to_string(), "row-42".to_string())]);
+        let allowed = BTreeSet::from(["find".to_string()]);
+        let substituted = substitute_step_nodes(&step.op, &nodes, &allowed).unwrap();
+        let Op::Type { target, .. } = substituted else {
+            panic!("type")
+        };
+        assert_eq!(target, "row-42x");
     }
 
     #[test]
