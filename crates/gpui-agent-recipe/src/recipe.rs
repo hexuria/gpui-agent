@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::error::{RecipeError, RecipeErrorCode, err};
 use crate::param::Param;
 use crate::registry::Registry;
-use crate::schema::{OpSchema, SchemaKind};
+use crate::schema::{OpSchema, SchemaKind, compile_embedded_schema};
 
 /// Recipe document version (not the wire protocol version).
 pub const RECIPE_FORMAT_VERSION: u32 = 1;
@@ -1318,10 +1318,15 @@ pub fn lint_recipe(recipe: &Recipe, registry: &Registry) -> Vec<RecipeError> {
 }
 
 /// Check `args` against an invoke schema: every required arg present, no
-/// arg the schema does not declare, and declared types respected.
+/// arg the schema does not declare, declared top-level types respected,
+/// and embedded JSON Schemas applied to the values they describe.
 ///
-/// Unbound (`bound == false`) strings that still hold a `$placeholder`
-/// are not type-checked; [`coerce_invoke_args`] types them at bind time.
+/// Unbound (`bound == false`) top-level strings that still hold a
+/// `$placeholder` are not type-checked; [`coerce_invoke_args`] types them
+/// at bind time. A value containing a `$placeholder` anywhere nested keeps
+/// its top-level type check but skips deep validation until binding.
+/// Nested placeholders are never deep-coerced: they remain strings after
+/// substitution unless the app interprets them itself.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "one flag: whether params are already bound"
@@ -1379,6 +1384,9 @@ pub(crate) fn check_invoke_args(
                 }
             ));
         };
+        // Existing top-level behavior: only a top-level string that is
+        // still a placeholder skips the type check before binding. A
+        // nested placeholder does not excuse the outer value's type.
         if !bound && value.as_str().is_some_and(string_has_placeholder) {
             continue;
         }
@@ -1389,13 +1397,38 @@ pub(crate) fn check_invoke_args(
             "bool" | "boolean" => value.is_boolean(),
             "object" => value.is_object(),
             "array" => value.is_array(),
-            _ => true,
+            "any" => true,
+            // `OpSchema::validate` refuses unknown spellings before a
+            // schema reaches the registry. Fail closed here too rather
+            // than silently disabling the check for a hand-built schema.
+            _ => false,
         };
         if !ok {
             return Err(format!(
                 "invoke `{}` arg `{name}` must be {}, got {value}",
                 schema.name, spec.ty
             ));
+        }
+        // A `$param` anywhere inside the value still stands in for text
+        // the recipe does not know yet. Deep validation waits for the
+        // bound check; the top-level type above has still been enforced.
+        if !bound && value_has_placeholder(value) {
+            continue;
+        }
+        if let Some(embedded) = &spec.schema {
+            let validator = compile_embedded_schema(embedded).map_err(|error| {
+                format!(
+                    "invoke `{}` arg `{name}` has an invalid embedded JSON Schema: {error}",
+                    schema.name
+                )
+            })?;
+            if let Err(error) = validator.validate(value) {
+                return Err(format!(
+                    "invoke `{}` arg `{name}` fails its JSON Schema at `{}`: {error}",
+                    schema.name,
+                    error.instance_path()
+                ));
+            }
         }
     }
     Ok(())
@@ -1588,6 +1621,17 @@ fn collect_placeholders_in_value(value: &Value, out: &mut BTreeSet<String>) {
             }
         }
         _ => {}
+    }
+}
+
+/// True when any string inside `value` contains a recipe `$param`
+/// placeholder. Escaped `$$` text is literal, exactly as in substitution.
+fn value_has_placeholder(value: &Value) -> bool {
+    match value {
+        Value::String(text) => string_has_placeholder(text),
+        Value::Array(items) => items.iter().any(value_has_placeholder),
+        Value::Object(map) => map.values().any(value_has_placeholder),
+        _ => false,
     }
 }
 

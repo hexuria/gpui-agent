@@ -58,6 +58,28 @@ fn invokes_response_shape_is_pinned() {
     assert!(InvokeSpec::table_from(None).is_err());
 }
 
+/// An argument `schema` is additive inside its row: rows without it keep
+/// the pinned bytes above, rows with it round-trip the JSON verbatim.
+#[test]
+fn invokes_response_embedded_schema_is_additive_and_lossless() {
+    use gpui_agent::invoke::{InvokeArg, InvokeArgType, InvokeSpec};
+
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"owner": {"type": "string"}},
+        "required": ["owner"],
+        "additionalProperties": false,
+    });
+    let table =
+        vec![InvokeSpec::new("x.save", "Save metadata.").with_arg(
+            InvokeArg::required("meta", InvokeArgType::Object).with_schema(schema.clone()),
+        )];
+    let wire = gpui_agent::invoke_table_json(&table);
+    assert_eq!(wire["invokes"][0]["args"][0]["schema"], schema);
+    let parsed = InvokeSpec::table_from(Some(&wire)).expect("schema rows parse");
+    assert_eq!(parsed, table);
+}
+
 #[test]
 fn request_bytes_are_pinned() {
     let cases: [(Op, &str); 20] = [

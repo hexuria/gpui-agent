@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_agent::client::AgentClient;
-use gpui_agent::invoke::InvokeSpec;
+use gpui_agent::invoke::{InvokeArg, InvokeArgType, InvokeEffect, InvokeSpec};
 use gpui_agent::protocol::{Op, PlatformKind};
 use gpui_agent::server::spawn_host;
 use gpui_agent_recipe::{
@@ -101,6 +101,101 @@ fn exported_file_is_exactly_the_invokes_the_host_answers() {
     assert_eq!(list["args"], serde_json::json!({}));
     assert_eq!(list["effects"], serde_json::json!(["read"]));
     assert_eq!(list["idempotent"], true);
+    // No schema materializes where a row did not declare one: files and
+    // wire rows without embedded schemas keep their previous shape.
+    assert!(
+        rows.iter()
+            .flat_map(|row| row["args"].as_object().into_iter().flatten())
+            .all(|(_, arg)| !arg.as_object().expect("arg row").contains_key("schema")),
+        "absent embedded schemas must remain absent"
+    );
+}
+
+fn embedded_schema_table() -> Vec<InvokeSpec> {
+    vec![
+        InvokeSpec::new("x.save", "Save rows.")
+            .with_effects(vec![InvokeEffect::Write])
+            .with_arg(
+                InvokeArg::required("rows", InvokeArgType::Array).with_schema(serde_json::json!({
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"id": {"type": "integer"}},
+                        "required": ["id"],
+                        "additionalProperties": false,
+                    },
+                })),
+            ),
+    ]
+}
+
+#[test]
+fn conversion_and_export_roundtrip_embedded_schemas() {
+    let table = embedded_schema_table();
+    let embedded = table[0].args[0].schema.clone().expect("fixture schema");
+
+    let converted = op_schema_from_invoke(&table[0]).expect("valid schema converts");
+    assert_eq!(
+        converted.args.as_ref().expect("args")["rows"]
+            .schema
+            .as_ref(),
+        Some(&embedded)
+    );
+
+    let exported = schema_file_json_from_invoke_table(&table).expect("valid table exports");
+    assert_eq!(exported["schemas"][0]["args"]["rows"]["schema"], embedded);
+    let path = std::env::temp_dir().join(format!(
+        "gpui-agent-embedded-export-{}.json",
+        std::process::id()
+    ));
+    std::fs::write(&path, exported.to_string()).expect("write exported schema");
+    let loaded = load_schema_file(&path).expect("exported embedded schema loads");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(
+        loaded
+            .get("x.save")
+            .expect("x.save")
+            .args
+            .as_ref()
+            .expect("args")["rows"]
+            .schema
+            .as_ref(),
+        Some(&embedded)
+    );
+
+    let registry = registry_from_invoke_table(&table).expect("table converts to a registry");
+    assert_eq!(
+        registry
+            .get("x.save")
+            .expect("x.save")
+            .args
+            .as_ref()
+            .expect("args")["rows"]
+            .schema
+            .as_ref(),
+        Some(&embedded)
+    );
+}
+
+#[test]
+fn conversion_and_export_reject_embedded_schemas_that_do_not_compile() {
+    let mut table = embedded_schema_table();
+    table[0].args[0].schema = Some(serde_json::json!({"type": "strng"}));
+    for err in [
+        op_schema_from_invoke(&table[0]).unwrap_err(),
+        registry_from_invoke_table(&table).unwrap_err(),
+        schema_file_json_from_invoke_table(&table).unwrap_err(),
+    ] {
+        assert_eq!(
+            err.code,
+            gpui_agent_recipe::RecipeErrorCode::InvalidSchema,
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("invalid embedded JSON Schema"),
+            "{err}"
+        );
+    }
 }
 
 #[test]
@@ -157,6 +252,83 @@ fn client_invoke_table_is_the_ergonomic_read() {
 
     let table = client.invoke_table().expect("live table");
     assert_eq!(table, TodoStore::invoke_table());
+
+    shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A minimal host whose table carries an embedded schema, used to prove
+/// the metadata survives the real `invokes` wire roundtrip.
+struct EmbeddedSchemaHost;
+
+impl gpui_agent::AgentHost for EmbeddedSchemaHost {
+    fn hello(&self) -> gpui_agent::HelloInfo {
+        gpui_agent::HelloInfo {
+            protocol: gpui_agent::PROTOCOL_VERSION,
+            framework: None,
+            device: None,
+            app: "embedded-schema".into(),
+            platform: PlatformKind::Headless,
+            os: "test".into(),
+            ready: true,
+            deliveries: vec![],
+            auth: gpui_agent::HelloAuth::None,
+            bundle_id: None,
+            executable: None,
+            features: vec![],
+        }
+    }
+
+    fn snapshot(&self) -> gpui_agent::UiTree {
+        gpui_agent::UiTree {
+            app: "embedded-schema".into(),
+            platform: PlatformKind::Headless,
+            ready: true,
+            nodes: vec![gpui_agent::UiNode::new("w", "window", "w")],
+            rev: None,
+        }
+    }
+
+    fn dispatch(&mut self, _op: &Op) -> Result<gpui_agent::dispatch::DispatchResult, String> {
+        Err("unsupported".into())
+    }
+
+    fn invokes(&self) -> Vec<InvokeSpec> {
+        embedded_schema_table()
+    }
+}
+
+#[test]
+fn embedded_schema_survives_the_live_wire_roundtrip_and_validates() {
+    let store = Arc::new(Mutex::new(EmbeddedSchemaHost));
+    let (addr, shutdown) =
+        spawn_host("127.0.0.1:0".parse().expect("valid addr"), None, store).expect("bind");
+    let mut client = AgentClient::connect(addr).with_timeout(Duration::from_secs(3));
+
+    let table = client.invoke_table().expect("live table");
+    assert_eq!(table, embedded_schema_table());
+    assert!(table[0].args[0].schema.is_some());
+
+    let mut registry = protocol_registry();
+    gpui_agent_recipe::merge_live_invokes(&mut registry, &mut client).expect("live table merges");
+    let good = parse_recipe_source(
+        r#"{"name":"x","steps":[{"id":"a","op":"invoke","name":"x.save","args":{"rows":[{"id":1}]}}]}"#,
+        "x",
+        true,
+    )
+    .expect("parse");
+    validate_recipe(&good, &registry).expect("valid nested rows validate live");
+    let bad = parse_recipe_source(
+        r#"{"name":"x","steps":[{"id":"a","op":"invoke","name":"x.save","args":{"rows":[{"id":"x"}]}}]}"#,
+        "x",
+        true,
+    )
+    .expect("parse");
+    let err = validate_recipe(&bad, &registry).unwrap_err();
+    assert_eq!(
+        err.code,
+        gpui_agent_recipe::RecipeErrorCode::InvalidArgs,
+        "{err}"
+    );
 
     shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
 }

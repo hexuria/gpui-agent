@@ -12,13 +12,15 @@
 //! closure-registration layer the table would dispatch through. What the
 //! shared dispatch adds is enforcement: for a host with a non-empty
 //! table [`check_invoke_args`] runs against `invokes()` before
-//! `host.dispatch` sees the call, so a wrong name or type is refused
-//! before the handler reads anything, and no host can publish a table
-//! its own dispatch does not follow. (A host with an empty table is
-//! unchecked, exactly as hosts were before tables existed.) Hosts whose
-//! `dispatch` is also called directly, in-process, can run the same
-//! helper against the same one table — the demo host does — so the two
-//! paths cannot diverge.
+//! `host.dispatch` sees the call, so a wrong name or top-level type is
+//! refused before the handler reads anything, and no host can publish a
+//! table its own dispatch does not follow. Embedded JSON Schemas are
+//! metadata for recipe-side validation and schema-file export; this
+//! central live gate deliberately does not deep-validate values. (A host
+//! with an empty table is unchecked, exactly as hosts were before tables
+//! existed.) Hosts whose `dispatch` is also called directly, in-process,
+//! can run the same helper against the same one table — the demo host
+//! does — so the two paths cannot diverge.
 
 use serde::{Deserialize, Serialize};
 
@@ -63,10 +65,10 @@ impl InvokeEffect {
 
 /// The JSON type an invoke argument carries on the wire.
 ///
-/// The spellings match what `gpui-agent-recipe`'s schema validation
-/// accepts (`string`, `number`, `integer`, `bool`, `object`, `array`);
-/// `Any` opts out of type checking and exports as `any`, which the
-/// recipe layer passes through as it does every unknown type.
+/// These variants emit the portable spellings `string`, `number`,
+/// `integer`, `bool`, `object`, and `array`; recipe-side validation also
+/// accepts `boolean` as the long spelling of `bool`. `Any` opts out of
+/// type checking and exports as the explicit spelling `any`.
 ///
 /// `#[non_exhaustive]` — the workspace convention for exported enums in
 /// library crates: the wire may learn new argument types, and a
@@ -134,6 +136,15 @@ pub struct InvokeArg {
     pub ty: InvokeArgType,
     /// True when the invoke refuses a call that omits this argument.
     pub required: bool,
+    /// Optional standard JSON Schema describing what is inside this
+    /// argument. It is metadata the host publishes for recipe-side
+    /// validation and schema-file export: the live pre-dispatch gate in
+    /// this crate deliberately checks names and top-level types only,
+    /// and never compiles or applies it. Boolean schemas are valid JSON
+    /// Schemas; external references are the consumer validator's
+    /// business, not part of this wire type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<serde_json::Value>,
 }
 
 impl InvokeArg {
@@ -148,6 +159,7 @@ impl InvokeArg {
             name: name.into(),
             ty,
             required,
+            schema: None,
         }
     }
 
@@ -159,6 +171,15 @@ impl InvokeArg {
     /// An optional argument of wire type `ty`.
     pub fn optional(name: impl Into<String>, ty: InvokeArgType) -> Self {
         Self::new(name, ty, false)
+    }
+
+    /// Attach the standard JSON Schema that describes what is inside
+    /// this argument. The schema is published and exported; it is not
+    /// applied by the live pre-dispatch gate.
+    #[must_use]
+    pub fn with_schema(mut self, schema: serde_json::Value) -> Self {
+        self.schema = Some(schema);
+        self
     }
 }
 
@@ -233,9 +254,11 @@ impl InvokeSpec {
 
     /// Check `args` against the spec before dispatch: every required
     /// argument present, no name the spec does not declare, declared
-    /// types respected. `null` (the `invoke` op's empty `args`) reads as
-    /// an empty object. The handler still reads values itself — this is
-    /// the names-and-types gate, not the value validation.
+    /// top-level types respected. `null` (the `invoke` op's empty `args`)
+    /// reads as an empty object. The handler still reads values itself —
+    /// this is the names-and-top-level-types gate, not deep value
+    /// validation. An argument's embedded JSON Schema is recipe/export
+    /// metadata here and is intentionally not applied on this live path.
     ///
     /// # Errors
     ///
@@ -369,6 +392,32 @@ mod tests {
     }
 
     #[test]
+    fn embedded_argument_schema_is_additive_wire_metadata() {
+        let schema = serde_json::json!({
+            "type": "array",
+            "items": {"type": "object", "required": ["id"]},
+        });
+        let spec = InvokeSpec::new("x.save", "Save rows.").with_arg(
+            InvokeArg::required("rows", InvokeArgType::Array).with_schema(schema.clone()),
+        );
+        let json = serde_json::to_value(&spec).unwrap();
+        assert_eq!(json["args"][0]["schema"], schema);
+        let back: InvokeSpec = serde_json::from_value(json).unwrap();
+        assert_eq!(back, spec);
+
+        // Boolean schemas are plain metadata here too; whether one is a
+        // usable validator is the recipe layer's compile step.
+        let spec = InvokeSpec::new("x.never", "Never accepts a payload.").with_arg(
+            InvokeArg::optional("payload", InvokeArgType::Any)
+                .with_schema(serde_json::json!(false)),
+        );
+        let json = serde_json::to_value(&spec).unwrap();
+        assert_eq!(json["args"][0]["schema"], serde_json::json!(false));
+        let back: InvokeSpec = serde_json::from_value(json).unwrap();
+        assert_eq!(back, spec);
+    }
+
+    #[test]
     fn table_json_roundtrips_through_table_from() {
         let json = invoke_table_json(&table());
         assert_eq!(json["invokes"][0]["name"], "todo.add");
@@ -456,6 +505,28 @@ mod tests {
         assert_eq!(err, "invoke `todo.add` arg `title` must be string, got 5");
         let err = check_invoke_args(&table(), "todo.add", &serde_json::json!([1])).unwrap_err();
         assert_eq!(err, "invoke `todo.add` args must be an object");
+    }
+
+    #[test]
+    fn embedded_schema_does_not_change_the_live_names_and_types_gate() {
+        // Deep validation is recipe-side/app-side by design. The central
+        // gate only proves `rows` is the declared array; it does not
+        // compile or apply the embedded schema.
+        let table = vec![InvokeSpec::new("x.save", "Save rows.").with_arg(
+            InvokeArg::required("rows", InvokeArgType::Array).with_schema(serde_json::json!({
+                "type": "array",
+                "items": {"type": "object", "required": ["id"]},
+            })),
+        )];
+        check_invoke_args(
+            &table,
+            "x.save",
+            &serde_json::json!({"rows": [1, "x", null]}),
+        )
+        .expect("the live gate checks only the top-level type");
+        let err =
+            check_invoke_args(&table, "x.save", &serde_json::json!({"rows": {}})).unwrap_err();
+        assert_eq!(err, "invoke `x.save` arg `rows` must be array, got {}");
     }
 
     #[test]

@@ -115,8 +115,8 @@ is `.wants`, unless the text starts with `{`. Path `-` reads stdin.
   (`recipe_missing_param`) and reject values for names the recipe does
   not declare (`recipe_unknown_param`). Repeating `--set` for one name is
   an error.
-- Values are substituted as text. Two exceptions: an `invoke` arg written
-  as exactly one placeholder (`"id": "$id"`) whose schema type is
+- Values are substituted as text. Two exceptions: a **top-level** `invoke`
+  arg written as exactly one placeholder (`"id": "$id"`) whose schema type is
   `number`, `integer`, or `bool` is converted to that type, so
   `--set id=1` sends `1`, not `"1"`; and a numeric field written as exactly
   one placeholder (`"x": "$x"`) is bound as a number before that field is
@@ -126,6 +126,11 @@ is `.wants`, unless the text starts with `{`. Path `-` reads stdin.
   literal numbers. The bound value must still be finite, the right kind of
   number, and in the field's range. A value that does not convert or is out of range fails
   with `recipe_invalid_param_value` or `recipe_invalid_step`.
+  There is deliberately **no deep type coercion**: a placeholder nested in
+  an object or array (for example `"rows": [{"id": "$id"}]`) remains the
+  string `"1"` after substitution. Authors of embedded argument schemas
+  must describe that string shape, or bind/validate a top-level arg where
+  the documented coercion applies.
 - Step `id` and `needs` are graph identity and are never substituted.
 
 ### Typed params
@@ -418,19 +423,48 @@ authenticated session.
   nor in `required`. `"args": {}` therefore means the invoke takes none.
   A schema that leaves `args` out does not list its args, and their
   names are not checked. `"args": null` is neither and is refused;
-- each arg has its declared type (`string`, `number`, `integer`, `bool`,
-  `object`, `array`; other type names are not checked). An arg that
-  still contains a placeholder is type-checked after binding.
+- each arg has its declared type. The closed vocabulary is `string`,
+  `number`, `integer`, `bool`, `boolean`, `object`, `array`, and `any`
+  (the explicit no-constraint spelling written by invoke-table
+  conversion). Unknown spellings are schema errors, not silent pass-throughs;
+- when an arg carries optional `"schema": …`, the value also validates
+  against that standard JSON Schema. The schema is compiled when the
+  schema row is validated/loaded, so a malformed embedded schema (or an
+  external `$ref` this retrieval-disabled build cannot resolve) is
+  `recipe_invalid_schema`; boolean schemas are valid. Value violations
+  are `recipe_invalid_args`. A value containing a `$param` anywhere
+  nested skips deep validation until binding and is validated after it;
+  nested substitutions remain strings because there is no speculative
+  deep coercion. An optional absent placeholder is still omitted at any
+  object depth before validation.
+
+Argument-spec objects are closed: keys other than `type`, `required`,
+and `schema` fail schema load. In particular `items` and `properties`
+are not sibling keys of the arg spec; put them inside `schema`:
+
+```json
+"rows": {
+  "type": "array",
+  "required": true,
+  "schema": {
+    "type": "array",
+    "items": {"type": "object", "required": ["id"]}
+  }
+}
+```
 
 Violations are `recipe_invalid_args`. The host's shared dispatch runs
-the same names-and-types check again before dispatch
+only the shallower names-and-top-level-types check again before dispatch
 (`check_invoke_args` against the published table, centrally, for every
 host that declares one — handler bodies stay in the app's own
-`dispatch`), so the table the app serves is the table it is held to —
-and a recipe validated live cannot drift away from what the app would
-answer. This is what keeps names like `nav.go` honest: the demo host
-declares it once in its table, and validation, the wire listing, and
-the pre-dispatch argument check all read that one row.
+`dispatch`). Deep/runtime validation is deliberately split: embedded
+schemas run recipe-side before send, and shapes depending on live app
+state remain the handler's job. The host gate never compiles or applies
+embedded schemas, so the table the app serves is the table it is held to
+without making live dispatch depend on a JSON Schema validator. This is
+what keeps names like `nav.go` honest: the demo host declares it once in
+its table, and validation, the wire listing, and the pre-dispatch
+argument check all read that one row.
 
 ### Confirmation
 
@@ -626,7 +660,7 @@ violation rather than the first.
 | `recipe_missing_param` | plan, run | A required param has no value |
 | `recipe_unknown_param` | plan, run | A value for a param the recipe does not declare |
 | `recipe_invalid_param_value` | plan, run | A value fails its param's `type`, `enum`, or `pattern`, or does not convert to the arg's schema type |
-| `recipe_invalid_schema` | all | A `--schema` file is invalid or redefines a name, or a live invoke table repeats a name / collides with a protocol op or stable id |
+| `recipe_invalid_schema` | all | A `--schema` file is invalid or redefines a name — including an unknown argument-spec key/type or an embedded JSON Schema that does not compile — or a live invoke table repeats a name / collides with a protocol op or stable id |
 | `recipe_live_schema` | all | The target host's live invoke table could not be read (connect, auth, or a malformed reply) — no silent file fallback |
 | `recipe_unresolved` | resolve | The intent did not map to exactly one op |
 

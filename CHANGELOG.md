@@ -30,6 +30,20 @@ The release also adds public invoke types rather than changing existing ones: `g
   can no longer approve invokes the connected host's gate would reject. Non-invoke rows (stable ids,
   protocol ops) are untouched, and a host without a table leaves validation exactly the files'. A
   table that cannot be read is `recipe_live_schema`, never a silent file fallback.
+- **Embedded invoke-argument JSON Schemas.** `InvokeArg` and recipe `ArgSchema` gain optional
+  additive `schema` metadata: a standard JSON Schema value (object or boolean) describing what is
+  inside an object/array/other argument. It round-trips through `Op::Invokes`,
+  `op_schema_from_invoke`, and `schema_file_json_from_invoke_table`. `gpui-agent-recipe` compiles it
+  when schema rows validate/load and checks values in `check_invoke_args`; malformed embedded schemas
+  are `recipe_invalid_schema`, and value violations are `recipe_invalid_args`. Values containing
+  nested `$param`s skip deep validation until binding, then validate as substituted — nested
+  placeholders remain strings because no speculative deep coercion was added. The live host
+  pre-dispatch gate intentionally remains names/top-level types only.
+- **Schema validation now fails closed (compatibility tightening).** Unknown keys in an argument
+  spec and unknown top-level type spellings are `recipe_invalid_schema` at load/validation rather
+  than silent pass-throughs. The accepted spellings are `string`, `number`, `integer`, `bool`,
+  `boolean`, `object`, `array`, and explicit `any`. Files that relied on misspelled types or ignored
+  sibling keys such as `items`/`properties` must move that content under `schema`.
 - **`integer` todo ids.** `todo.toggle` / `todo.delete` declare their `id` argument as `integer`
   (was `number`) in the demo table, the built-in todo registry, and `examples/schemas/todo.json`;
   fractional ids now fail validation and the pre-dispatch gate instead of the handler's `u64`

@@ -5,7 +5,9 @@ use gpui_agent::invoke::{InvokeEffect, InvokeSpec};
 use serde_json::json;
 
 use crate::error::{RecipeError, RecipeErrorCode, err};
-use crate::schema::{ArgSchema, Effect, OpSchema, SchemaKind};
+use crate::schema::{
+    ArgSchema, Effect, OpSchema, SchemaKind, compile_embedded_schema, invalid_embedded_schema,
+};
 
 /// In-process schema registry. No network, no shell data sources.
 #[derive(Debug, Clone, Default)]
@@ -178,6 +180,7 @@ fn arg(ty: &str, required: bool) -> ArgSchema {
     ArgSchema {
         ty: ty.into(),
         required,
+        schema: None,
     }
 }
 
@@ -563,7 +566,7 @@ pub fn registry_from_schema_paths(paths: &[PathBuf]) -> Result<Registry, RecipeE
 /// the source; result shapes and keywords stay unrepresented (the table
 /// does not carry them), matching what a hand-written file may omit.
 ///
-/// Two table shapes are refused rather than converted:
+/// Three table shapes are refused rather than converted:
 ///
 /// - a row naming a protocol op (`press`, `scroll`, … — the wire's own
 ///   `op` tags, see [`gpui_agent::protocol::PROTOCOL_OP_NAMES`]). Those
@@ -575,6 +578,9 @@ pub fn registry_from_schema_paths(paths: &[PathBuf]) -> Result<Registry, RecipeE
 ///   first-match, but the `BTreeMap` conversion below is last-wins, so
 ///   converting would validate against a different row than the host
 ///   dispatches on. A host doing this has a table bug.
+/// - an embedded argument schema this build cannot compile. Conversion
+///   must not write metadata that would fail only when a consumer later
+///   validates the file.
 ///
 /// # Errors
 ///
@@ -622,10 +628,21 @@ pub fn op_schema_from_invoke(spec: &InvokeSpec) -> Result<OpSchema, RecipeError>
                 ArgSchema {
                     ty: arg.ty.as_str().to_string(),
                     required: arg.required,
+                    schema: arg.schema.clone(),
                 },
             )
         })
         .collect();
+    // A host table is metadata, not proof that its embedded schemas
+    // compile: conversion/export must not write a file that fails only
+    // when someone later validates it.
+    for (arg_name, arg) in &args {
+        if let Some(schema) = &arg.schema
+            && let Err(error) = compile_embedded_schema(schema)
+        {
+            return Err(invalid_embedded_schema(&spec.name, arg_name, &error));
+        }
+    }
     Ok(OpSchema {
         name: spec.name.clone(),
         kind: SchemaKind::Invoke,
