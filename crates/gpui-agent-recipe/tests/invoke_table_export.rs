@@ -1,10 +1,10 @@
 //! The todo invoke table, exported as a schema registry and file.
 //!
 //! The table in `todo-core` is the single declaration; these tests pin
-//! what the conversion hands the recipe layer: the same registry the
-//! hand-written `examples/schemas/todo.json` produces for the invokes
-//! they share, and a live `invokes` answer that validates recipes end
-//! to end.
+//! what the conversion hands the recipe layer: exact parity with the
+//! invoke rows of the hand-written `examples/schemas/todo.json` — every
+//! live row in the file, no phantom file invoke — and a live `invokes`
+//! answer that validates recipes end to end.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -26,15 +26,19 @@ fn todo_json_path() -> PathBuf {
 }
 
 #[test]
-fn exported_rows_match_the_handwritten_file_where_it_names_them() {
+fn exported_rows_and_the_handwritten_file_are_exactly_the_live_table() {
     let handwritten = load_schema_file(&todo_json_path()).expect("todo.json parses");
-    for spec in TodoStore::invoke_table() {
-        let Some(file_row) = handwritten.get(&spec.name) else {
-            // `nav.go` is not in the committed file yet; the export is
-            // allowed to know more than the hand-written copy.
-            continue;
-        };
-        let exported = op_schema_from_invoke(&spec).expect("todo table rows convert");
+    let table = TodoStore::invoke_table();
+
+    // Every live row is in the file, field for field — nothing the host
+    // answers is missing or drifted in the offline copy. (The table does
+    // not carry `verified`/`result`/`keywords`, so those stay the file's
+    // own enrichment and are not compared.)
+    for spec in &table {
+        let file_row = handwritten
+            .get(&spec.name)
+            .unwrap_or_else(|| panic!("{} is answered live but missing from todo.json", spec.name));
+        let exported = op_schema_from_invoke(spec).expect("todo table rows convert");
         assert_eq!(exported.name, file_row.name, "{}", spec.name);
         assert_eq!(exported.kind, file_row.kind, "{}", spec.name);
         assert_eq!(exported.description, file_row.description, "{}", spec.name);
@@ -43,10 +47,34 @@ fn exported_rows_match_the_handwritten_file_where_it_names_them() {
         assert_eq!(exported.required, file_row.required, "{}", spec.name);
         assert_eq!(exported.args, file_row.args, "{}", spec.name);
     }
+
+    // …and the other direction: no file invoke is a phantom the host
+    // does not answer. Together with the loop above the file's invoke
+    // rows and the live table are the same set — exact parity, not
+    // intersection. `id` rows are the file's own business (the table
+    // only ever describes invokes) and are excluded.
+    let live: std::collections::BTreeSet<&str> =
+        table.iter().map(|spec| spec.name.as_str()).collect();
+    let file_invokes: Vec<&str> = handwritten
+        .iter()
+        .filter(|row| matches!(row.kind, gpui_agent_recipe::SchemaKind::Invoke))
+        .map(|row| row.name.as_str())
+        .collect();
+    for name in &file_invokes {
+        assert!(
+            live.contains(name),
+            "todo.json names `{name}` but the host does not answer it live"
+        );
+    }
+    assert_eq!(
+        file_invokes.len(),
+        live.len(),
+        "the file's invoke rows and the live table must be the same set"
+    );
 }
 
 #[test]
-fn exported_file_covers_every_invoke_the_host_answers() {
+fn exported_file_is_exactly_the_invokes_the_host_answers() {
     let table = TodoStore::invoke_table();
     let json = schema_file_json_from_invoke_table(&table).expect("the todo table exports");
     let rows = json["schemas"].as_array().expect("schemas array");
@@ -54,16 +82,19 @@ fn exported_file_covers_every_invoke_the_host_answers() {
         .iter()
         .map(|row| row["name"].as_str().expect("name"))
         .collect();
-    for expected in [
-        "todo.add",
-        "todo.toggle",
-        "todo.delete",
-        "todo.list",
-        "nav.go",
-        "todo.toggle_sidebar",
-    ] {
-        assert!(names.contains(&expected), "{expected} not in {names:?}");
-    }
+    // Not containment: the export is the table, in declaration order —
+    // no missing row, no extra row.
+    assert_eq!(
+        names,
+        [
+            "todo.add",
+            "todo.toggle",
+            "todo.delete",
+            "todo.list",
+            "nav.go",
+            "todo.toggle_sidebar",
+        ]
+    );
     // The exported shape is the closed-args form: even zero-arg invokes
     // write `args` so a passed arg is refused downstream.
     let list = rows.iter().find(|row| row["name"] == "todo.list").unwrap();

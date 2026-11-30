@@ -745,8 +745,13 @@ impl TodoStore {
 
     fn invoke(&mut self, name: &str, args: &serde_json::Value) -> Result<DispatchResult, String> {
         // Names and types are the table's job; values stay the handler's.
-        // A refusal here means nothing ran — the handler bodies below keep
-        // their own `ok_or`/`arg_id` extraction as the second line.
+        // On the wire the shared dispatch has already run this same check
+        // against this same table, so it can never fire there — what it
+        // covers is direct `dispatch` callers (in-process tests and
+        // harnesses), and one helper reading one table is what keeps the
+        // two paths from diverging. A refusal either way means nothing
+        // ran — the handler bodies below keep their own
+        // `ok_or`/`arg_id` extraction as the second line.
         check_invoke_args(&Self::invoke_table(), name, args)?;
         match name {
             "todo.add" => {
@@ -2043,6 +2048,42 @@ mod invoke_table_tests {
             .dispatch(&invoke("todo.nuke", serde_json::Value::Null))
             .unwrap_err();
         assert_eq!(err, "unknown invoke `todo.nuke`");
+    }
+
+    #[test]
+    fn wire_and_direct_refusals_are_the_one_gate() {
+        // The shared dispatch refuses bad invoke calls against the
+        // published table before `dispatch`; the host's own handler check
+        // covers direct callers. Both read the one table with the one
+        // helper, so the refusal is byte-for-byte the same — and either
+        // way nothing ran: no mutation, no event.
+        let mut store = TodoStore::default();
+        let rev = store.rev;
+        for op in [
+            invoke("todo.nope", serde_json::Value::Null),
+            invoke("todo.add", serde_json::json!({})),
+            invoke("todo.add", serde_json::json!({"title": 5})),
+            invoke("todo.list", serde_json::json!({"junk": 1})),
+        ] {
+            let direct = store.dispatch(&op).unwrap_err();
+            let resp = handle_request(&mut store, Request::new("1", op), None, None);
+            assert!(!resp.ok, "{resp:?}");
+            assert_eq!(
+                resp.error.as_deref(),
+                Some(direct.as_str()),
+                "wire and direct must refuse byte-for-byte the same"
+            );
+        }
+        assert_eq!(store.rev, rev, "a refused invoke must not mutate");
+        assert!(
+            store
+                .event_ring()
+                .expect("todo host bridges a ring")
+                .since(None, 10)
+                .events
+                .is_empty(),
+            "a refused invoke must not emit an event"
+        );
     }
 
     #[test]

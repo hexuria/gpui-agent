@@ -589,8 +589,14 @@ one namespace in the recipe tooling, so a table row named like a wire
 or repeating an argument name is refused there. App-prefixed names
 (`todo.add`) keep the namespaces apart. A host declares its names once
 in its invoke table (`AgentHost::invokes`); the read-only `invokes` op
-serves that declaration, and the same rows gate argument names and
-types before dispatch. The sample todo host's table:
+serves that declaration, and the shared dispatch holds the host to it —
+an `invoke` call the rows do not admit (unknown name, missing required
+argument, undeclared argument, mistyped value) is refused before the
+host's `dispatch` runs. A host without a table (the default) is
+unchecked: `invoke` calls pass to `dispatch` exactly as they did before
+tables existed. What runs after the gate stays app-owned — the table is
+metadata plus the names-and-types gate, not a dispatch mechanism. The
+sample todo host's table:
 
 | Name | Args | Result |
 | --- | --- | --- |

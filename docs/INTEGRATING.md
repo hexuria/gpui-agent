@@ -148,12 +148,20 @@ Four things read that one declaration:
    `invokes` op itself (`{"invokes":[{name, description, effects,
    idempotent, args}…]}`); `dispatch` never sees it. Clients read it
    with `AgentClient::invoke_table()`.
-2. **The pre-dispatch argument check.** Call
-   `gpui_agent::check_invoke_args(&table, name, args)?` at the top of
-   your `invoke` handler: every required argument present, no
-   undeclared name (a typo never reaches the handler as a silent
-   no-op), declared wire types respected. Values stay the handler's own
-   job — this is the names-and-types gate.
+2. **The pre-dispatch argument check.** The shared dispatch runs
+   `check_invoke_args` against `invokes()` for you, before
+   `host.dispatch` sees the call: an unknown name, a missing required
+   argument, an undeclared name (a typo never reaches the handler as a
+   silent no-op), a mistyped value — all refused before anything runs.
+   The table you serve is therefore the table you are held to; you
+   cannot publish rows your dispatch does not follow. What runs after
+   the gate stays yours: handler bodies live in your own `dispatch`,
+   reading and validating values — the table is metadata plus the
+   names-and-types gate, deliberately **not** a closure-registration
+   dispatch mechanism. If your `dispatch` is also called directly
+   in-process, put the same helper (`gpui_agent::check_invoke_args`)
+   at the top of your `invoke` handler, against the same one table, so
+   the two paths cannot diverge — the demo host does exactly this.
 3. **The schema file, made not written.**
    `gpui_agent_recipe::schema_file_json_from_invoke_table(&table)`
    exports the `{"schemas":[…]}` shape `--schema` reads, so editors and
@@ -164,8 +172,9 @@ Four things read that one declaration:
    compares the export against the committed file — a file that drifts
    from the table fails the test, instead of failing your agents. (The
    sample todo host is the proof of why: its `nav.go` was answered in
-   the Rust dispatch without ever reaching the hand-written
-   `examples/schemas/todo.json` — nothing compared the two.)
+   the Rust dispatch long before it reached the hand-written
+   `examples/schemas/todo.json` — nothing compared the two. The parity
+   test in `invoke_table_export.rs` now does, both ways.)
 4. **Live recipe validation.** `recipe validate` / `plan` / `resolve`
    with a target, `recipe run` always, and every MCP recipe tool merge
    the table into the schema registry before validating — live rows
@@ -177,9 +186,13 @@ Four things read that one declaration:
 is indistinguishable from a pre-feature host: the op is refused with
 `unsupported_op` and `hello.features` omits `invokes`. Clients fall
 back to schema files exactly as before — additive only, no wire version
-bump. What the table deliberately does not carry yet: aliases and
-refused names have no representation, and result shapes / intent
-keywords stay documentation in the schema file, not metadata here.
+bump. `invoke` calls to a host without a table pass to `dispatch`
+unchecked, exactly as they always have (hosts built before tables
+existed answer names the SDK knows nothing about); the pre-dispatch
+gate exists only where a table is published. What the table
+deliberately does not carry yet: aliases and refused names have no
+representation, and result shapes / intent keywords stay documentation
+in the schema file, not metadata here.
 
 ## 3. Assign stable ids
 
@@ -273,9 +286,10 @@ reuses a single TCP session across `tools/call`.
 - [ ] Page roots assertable after nav clicks
 - [ ] Overlays/sidebar/modals: stable id + `visible` (keep the node when closed if agents must assert “known but hidden”)
 - [ ] Honest bounds for `in_viewport`; headless stays `in_viewport_unavailable`
-- [ ] `invokes()` returns the one table every invoke is declared in;
-      `check_invoke_args` gates the handler; a test pins every table
-      row to a dispatch arm and the committed schema file to the export
+- [ ] `invokes()` returns the one table every invoke is declared in
+      (the shared dispatch gates wire calls on it; handler bodies stay
+      in your own `dispatch`); a test pins every table row to a dispatch
+      arm and the committed schema file to the export
 - [ ] Optional `invoke` map documented for agents
 - [ ] Optional: check in a JSON `recipe` of those ops so agents run one
       CLI invocation instead of one process per click

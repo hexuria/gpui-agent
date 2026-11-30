@@ -58,8 +58,21 @@ pub trait AgentHost: Send {
     /// Empty — the default — means the read-only `invokes` op is refused
     /// with `unsupported_op` and `hello.features` omits the capability:
     /// the host is indistinguishable from one built before the op
-    /// existed, and clients fall back to schema files. A non-empty table
-    /// is served by the shared dispatch; `dispatch` never sees the op.
+    /// existed, and clients fall back to schema files. `invoke` calls
+    /// pass to [`Self::dispatch`] unchecked, exactly as they always
+    /// have — a tableless host may answer names the SDK knows nothing
+    /// about (the 0.1 nsh adapter's `press`/`scroll`/…).
+    ///
+    /// A non-empty table is *enforced*, not just listed: the shared
+    /// dispatch answers the `invokes` op with it (`dispatch` never sees
+    /// that op) and refuses any `invoke` call the table does not admit —
+    /// an unknown name, a missing required argument, an undeclared
+    /// argument, a mistyped value — before `dispatch` runs. The table
+    /// the host serves is therefore the table it is held to. What runs
+    /// after the gate stays app-owned: handler bodies live in
+    /// [`Self::dispatch`], reading and validating values themselves —
+    /// the table is metadata plus the names-and-types gate, never a
+    /// dispatch mechanism.
     fn invokes(&self) -> Vec<crate::invoke::InvokeSpec> {
         Vec::new()
     }

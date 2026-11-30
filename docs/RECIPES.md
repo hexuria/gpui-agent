@@ -406,14 +406,15 @@ authenticated session.
   `object`, `array`; other type names are not checked). An arg that
   still contains a placeholder is type-checked after binding.
 
-Violations are `recipe_invalid_args`. Hosts are expected to run the
-same names-and-types check again before dispatch (`check_invoke_args`
-in the SDK; the demo host wires it), so the table the app serves is the
-table it enforces — and a recipe validated live cannot drift away from
-what the app would answer. This is what keeps names like `nav.go`
-honest: the demo host declares it once in its table, and validation,
-the wire listing, and the pre-dispatch argument check all read that
-one row.
+Violations are `recipe_invalid_args`. The host's shared dispatch runs
+the same names-and-types check again before dispatch
+(`check_invoke_args` against the published table, centrally, for every
+host that declares one — handler bodies stay in the app's own
+`dispatch`), so the table the app serves is the table it is held to —
+and a recipe validated live cannot drift away from what the app would
+answer. This is what keeps names like `nav.go` honest: the demo host
+declares it once in its table, and validation, the wire listing, and
+the pre-dispatch argument check all read that one row.
 
 ### Confirmation
 

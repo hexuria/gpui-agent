@@ -1,8 +1,11 @@
 //! Live invoke-table validation: `recipe validate` / `plan` / `run` read
 //! the host's own table when a target is named, and stay offline when
-//! none is. `nav.go` is the probe — it is in `TodoStore::invoke_table`
-//! but deliberately not in `examples/schemas/todo.json`, so only a live
-//! read can validate it.
+//! none is. The probe is `probe.echo` — an invoke the probe host answers
+//! but no schema file anywhere declares, so only a live read can
+//! validate it. (`nav.go` was the probe until it joined
+//! `examples/schemas/todo.json` when the file came to exact parity with
+//! the live table; a row a file can name no longer proves the read was
+//! live.)
 
 mod common;
 
@@ -11,9 +14,12 @@ use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
-use common::{RuntimeRoot, Todo};
-use gpui_agent::protocol::PlatformKind;
+use common::RuntimeRoot;
+use gpui_agent::dispatch::DispatchResult;
+use gpui_agent::invoke::{InvokeArg, InvokeArgType, InvokeEffect, InvokeSpec};
+use gpui_agent::protocol::{Op, PlatformKind};
 use gpui_agent::server::spawn_host;
+use gpui_agent::{AgentHost, KeybindingInfo};
 use serde_json::Value;
 use todo_core::TodoStore;
 
@@ -41,26 +47,112 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// A tokenless todo host: validate/plan/resolve must not require a token
-/// the host itself does not ask for.
-struct Tokenless {
-    addr: String,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+const PROBE_NAME: &str = "probe.echo";
+
+/// A todo host whose table carries one invoke no schema file anywhere
+/// declares. Every other op delegates to the wrapped store, so the host
+/// is the real todo host plus exactly one live-only row — the probe the
+/// offline/online contrast in this file is proven with.
+struct ProbeHost {
+    store: TodoStore,
 }
 
-impl Tokenless {
-    fn spawn() -> Self {
-        let store = Arc::new(Mutex::new(TodoStore::new(PlatformKind::Headless)));
-        let (addr, shutdown) =
-            spawn_host("127.0.0.1:0".parse().expect("test fixture"), None, store).expect("bind");
-        Self {
-            addr: addr.to_string(),
-            shutdown,
-        }
+impl ProbeHost {
+    fn table() -> Vec<InvokeSpec> {
+        let mut table = TodoStore::invoke_table();
+        table.push(
+            InvokeSpec::new(PROBE_NAME, "Echo the note back (live-only test probe).")
+                .with_effects(vec![InvokeEffect::Read])
+                .idempotent()
+                .with_arg(InvokeArg::required("note", InvokeArgType::String)),
+        );
+        table
     }
 }
 
-impl Drop for Tokenless {
+impl AgentHost for ProbeHost {
+    fn hello(&self) -> gpui_agent::HelloInfo {
+        self.store.hello()
+    }
+
+    fn snapshot(&self) -> gpui_agent::UiTree {
+        self.store.snapshot()
+    }
+
+    fn revision(&self) -> Option<u64> {
+        self.store.revision()
+    }
+
+    fn event_ring(&self) -> Option<&gpui_agent::event::EventRing> {
+        self.store.event_ring()
+    }
+
+    fn keybindings(&self) -> Vec<KeybindingInfo> {
+        self.store.keybindings()
+    }
+
+    fn invokes(&self) -> Vec<InvokeSpec> {
+        Self::table()
+    }
+
+    fn is_app_focused(&self) -> bool {
+        self.store.is_app_focused()
+    }
+
+    fn dispatch(&mut self, op: &Op) -> Result<DispatchResult, String> {
+        if let Op::Invoke { name, args } = op {
+            if name == PROBE_NAME {
+                let note = args
+                    .get("note")
+                    .and_then(|value| value.as_str())
+                    .ok_or("probe.echo requires args.note")?;
+                return Ok(DispatchResult::json(serde_json::json!({ "echo": note })));
+            }
+        }
+        self.store.dispatch(op)
+    }
+}
+
+/// A spawned probe host; `token` is the HMAC secret when `Some`, so both
+/// the tokenless and the token-requiring shapes come from one fixture.
+struct Probe {
+    addr: String,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    host: Arc<Mutex<ProbeHost>>,
+}
+
+impl Probe {
+    fn spawn(token: Option<&str>) -> Self {
+        let host = Arc::new(Mutex::new(ProbeHost {
+            store: TodoStore::new(PlatformKind::Headless),
+        }));
+        let (addr, shutdown) = spawn_host(
+            "127.0.0.1:0".parse().expect("test fixture"),
+            token.map(str::to_owned),
+            Arc::clone(&host),
+        )
+        .expect("bind");
+        Self {
+            addr: addr.to_string(),
+            shutdown,
+            host,
+        }
+    }
+
+    fn done_titles(&self) -> Vec<String> {
+        self.host
+            .lock()
+            .expect("test fixture")
+            .store
+            .items()
+            .iter()
+            .filter(|item| item.done)
+            .map(|item| item.title.clone())
+            .collect()
+    }
+}
+
+impl Drop for Probe {
     fn drop(&mut self) {
         self.shutdown
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -74,10 +166,10 @@ fn write_file(dir: &Path, name: &str, text: &str) -> std::path::PathBuf {
     path
 }
 
-const NAV_GO_RECIPE: &str = r#"{
-    "name": "nav",
+const PROBE_RECIPE: &str = r#"{
+    "name": "probe",
     "steps": [
-        {"id": "go", "op": "invoke", "name": "nav.go", "args": {"page": "settings"}}
+        {"id": "echo", "op": "invoke", "name": "probe.echo", "args": {"note": "hi"}}
     ]
 }"#;
 
@@ -92,11 +184,12 @@ const TODO_ADD_RECIPE: &str = r#"{
 #[test]
 fn validate_is_offline_without_a_target_even_when_a_host_runs() {
     let runtime = RuntimeRoot::new();
-    let _live = Tokenless::spawn();
-    let recipe = write_file(runtime.path(), "nav.json", NAV_GO_RECIPE);
+    let _live = Probe::spawn(None);
+    let recipe = write_file(runtime.path(), "probe.json", PROBE_RECIPE);
 
-    // No --addr/--connect/--session: nothing dials out, `nav.go` is not in
-    // any file, so the recipe fails closed exactly as before this feature.
+    // No --addr/--connect/--session: nothing dials out, `probe.echo` is in
+    // no file, so the recipe fails closed exactly as before this feature —
+    // even though the host that would answer it is right there.
     let output = cli(
         &runtime,
         &["recipe", "validate", recipe.to_str().expect("utf-8 path")],
@@ -112,7 +205,7 @@ fn validate_is_offline_without_a_target_even_when_a_host_runs() {
 #[test]
 fn ambient_target_env_vars_do_not_turn_offline_validation_into_a_dial_out() {
     let runtime = RuntimeRoot::new();
-    let recipe = write_file(runtime.path(), "nav.json", NAV_GO_RECIPE);
+    let recipe = write_file(runtime.path(), "probe.json", PROBE_RECIPE);
 
     // GPUI_AGENT_ADDR/CONNECT/SESSION are ambient shell state, sometimes
     // stale. Even pointing them at a dead port, a missing app and a
@@ -141,8 +234,8 @@ fn ambient_target_env_vars_do_not_turn_offline_validation_into_a_dial_out() {
 #[test]
 fn validate_reads_the_live_table_when_addr_is_supplied() {
     let runtime = RuntimeRoot::new();
-    let live = Tokenless::spawn();
-    let recipe = write_file(runtime.path(), "nav.json", NAV_GO_RECIPE);
+    let live = Probe::spawn(None);
+    let recipe = write_file(runtime.path(), "probe.json", PROBE_RECIPE);
 
     // No --schema anywhere: the host's own table is the whole source, and
     // no token is required — the host does not ask for one either.
@@ -168,7 +261,7 @@ fn validate_reads_the_live_table_when_addr_is_supplied() {
 #[test]
 fn validate_and_plan_share_the_live_read() {
     let runtime = RuntimeRoot::new();
-    let live = Tokenless::spawn();
+    let live = Probe::spawn(None);
     let recipe = write_file(runtime.path(), "add.json", TODO_ADD_RECIPE);
 
     for args in [
@@ -199,7 +292,7 @@ fn validate_and_plan_share_the_live_read() {
 #[test]
 fn validate_against_a_dead_host_is_live_schema_not_a_silent_file_fallback() {
     let runtime = RuntimeRoot::new();
-    let recipe = write_file(runtime.path(), "nav.json", NAV_GO_RECIPE);
+    let recipe = write_file(runtime.path(), "probe.json", PROBE_RECIPE);
 
     // The user named a target: validating against stale files instead
     // would be exactly the drift this feature removes, so it is an error.
@@ -222,8 +315,8 @@ fn validate_against_a_dead_host_is_live_schema_not_a_silent_file_fallback() {
 #[test]
 fn validate_against_a_token_host_without_a_token_surfaces_the_hosts_own_refusal() {
     let runtime = RuntimeRoot::new();
-    let live = Todo::spawn(TOKEN);
-    let recipe = write_file(runtime.path(), "nav.json", NAV_GO_RECIPE);
+    let live = Probe::spawn(Some(TOKEN));
+    let recipe = write_file(runtime.path(), "probe.json", PROBE_RECIPE);
     let path = recipe.to_str().expect("utf-8 path").to_string();
 
     // The CLI does not require a token for validate — but this host does,
@@ -255,7 +348,7 @@ fn validate_against_a_token_host_without_a_token_surfaces_the_hosts_own_refusal(
 #[test]
 fn a_stale_file_row_does_not_override_the_live_host() {
     let runtime = RuntimeRoot::new();
-    let live = Tokenless::spawn();
+    let live = Probe::spawn(None);
 
     // The hand-written file drifted: it says `todo.add` takes `titl`.
     let stale_schema = write_file(
@@ -332,7 +425,7 @@ fn a_stale_file_row_does_not_override_the_live_host() {
 #[test]
 fn file_only_invokes_survive_the_merge() {
     let runtime = RuntimeRoot::new();
-    let live = Tokenless::spawn();
+    let live = Probe::spawn(None);
 
     // `todo.legacy` is in no live table; the file is the only source and
     // unrelated rows are not the merge's business.
@@ -379,10 +472,10 @@ fn file_only_invokes_survive_the_merge() {
 #[test]
 fn run_merges_the_live_table_without_any_schema_file() {
     let runtime = RuntimeRoot::new();
-    let live = Todo::spawn(TOKEN);
-    let recipe = write_file(runtime.path(), "nav.json", NAV_GO_RECIPE);
+    let live = Probe::spawn(Some(TOKEN));
+    let recipe = write_file(runtime.path(), "probe.json", PROBE_RECIPE);
 
-    // `nav.go` is in no committed schema file: this run validates,
+    // `probe.echo` is in no schema file anywhere: this run validates,
     // compiles and executes on the host's own table alone.
     let output = cli(
         &runtime,
@@ -406,15 +499,15 @@ fn run_merges_the_live_table_without_any_schema_file() {
     assert_eq!(
         live.done_titles(),
         Vec::<String>::new(),
-        "nav.go writes no todos"
+        "probe.echo writes no todos"
     );
 }
 
 #[test]
 fn session_targets_read_the_live_table_too() {
     let runtime = RuntimeRoot::new();
-    let live = Todo::spawn(TOKEN);
-    let recipe = write_file(runtime.path(), "nav.json", NAV_GO_RECIPE);
+    let live = Probe::spawn(Some(TOKEN));
+    let recipe = write_file(runtime.path(), "probe.json", PROBE_RECIPE);
 
     let attached = cli(
         &runtime,
@@ -450,7 +543,7 @@ fn session_targets_read_the_live_table_too() {
 #[test]
 fn mcp_recipe_validate_reads_the_live_table() {
     let runtime = RuntimeRoot::new();
-    let live = Todo::spawn(TOKEN);
+    let live = Probe::spawn(Some(TOKEN));
     let mut child = Command::new(env!("CARGO_BIN_EXE_gpui-agent"))
         .args(["--addr", live.addr.as_str(), "--token", TOKEN, "mcp"])
         .env("GPUI_AGENT_RUNTIME_DIR", runtime.path())
@@ -464,7 +557,7 @@ fn mcp_recipe_validate_reads_the_live_table() {
         let mut stdin = child.stdin.take().expect("stdin");
         // The recipe rides inside one NDJSON line, so it is the compact
         // spelling, not the pretty fixture the CLI file tests use.
-        let compact: Value = serde_json::from_str(NAV_GO_RECIPE).expect("test fixture");
+        let compact: Value = serde_json::from_str(PROBE_RECIPE).expect("test fixture");
         writeln!(
             stdin,
             r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"recipe_validate","arguments":{{"recipe":{compact}}}}}}}"#
@@ -481,7 +574,7 @@ fn mcp_recipe_validate_reads_the_live_table() {
     let reply: Value = serde_json::from_str(&reply_line).expect("json-rpc line");
     assert!(
         reply["result"].get("isError").is_none(),
-        "nav.go must validate against the live table: {reply}"
+        "probe.echo must validate against the live table: {reply}"
     );
     let text: Value =
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();

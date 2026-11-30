@@ -54,6 +54,19 @@
       "keywords": ["list", "todos", "items"]
     },
     {
+      "name": "nav.go",
+      "kind": "invoke",
+      "description": "Navigate to a page (`todos` or `settings`).",
+      "effects": ["write"],
+      "idempotent": true,
+      "verified": true,
+      "required": ["page"],
+      "args": {
+        "page": { "type": "string", "required": true }
+      },
+      "keywords": ["nav", "navigate", "page", "settings", "todos"]
+    },
+    {
       "name": "todo.toggle_sidebar",
       "kind": "invoke",
       "description": "Toggle the nav sidebar (sets todo-nav visible).",

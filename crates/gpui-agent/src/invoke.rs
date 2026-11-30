@@ -6,9 +6,19 @@
 //! `gpui-agent-recipe`) the exported schema file. `keybindings` is the
 //! precedent: the host lists what it answers and a client can ask for it.
 //!
-//! The table is metadata only. Dispatch stays in the host's own code;
-//! [`check_invoke_args`] runs before it so a wrong name or type is
-//! refused before the handler reads anything.
+//! The table is metadata plus a gate, never a dispatch mechanism.
+//! Handler bodies stay in the host's own `dispatch` — app-owned, reading
+//! and validating values themselves; there is deliberately no
+//! closure-registration layer the table would dispatch through. What the
+//! shared dispatch adds is enforcement: for a host with a non-empty
+//! table [`check_invoke_args`] runs against `invokes()` before
+//! `host.dispatch` sees the call, so a wrong name or type is refused
+//! before the handler reads anything, and no host can publish a table
+//! its own dispatch does not follow. (A host with an empty table is
+//! unchecked, exactly as hosts were before tables existed.) Hosts whose
+//! `dispatch` is also called directly, in-process, can run the same
+//! helper against the same one table — the demo host does — so the two
+//! paths cannot diverge.
 
 use serde::{Deserialize, Serialize};
 
