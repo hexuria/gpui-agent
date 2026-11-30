@@ -85,8 +85,8 @@ fn json_recipe(max_steps: u64) -> Recipe {
     .unwrap()
 }
 
-fn run(
-    host: &TestHost<ScrollHost>,
+fn run<H: AgentHost>(
+    host: &TestHost<H>,
     recipe: &Recipe,
 ) -> Result<gpui_agent_recipe::Receipt, RunError> {
     let plan = compile_plan(recipe, &BTreeMap::new(), &todo_registry()).unwrap();
@@ -100,6 +100,63 @@ fn found_after_two_scroll_steps() {
     let receipt = run(&host, &json_recipe(5)).expect("run");
     assert_eq!(receipt.steps[0].result.as_ref().unwrap()["steps"], 2);
     assert_eq!(host.host().lock().unwrap().scrolls, 2);
+}
+
+#[test]
+fn smooth_scroll_reveal_is_polled_until_revision_or_signature_changes() {
+    struct AsyncState {
+        revealed: bool,
+        rev: u64,
+    }
+    struct AsyncRevealHost {
+        state: std::sync::Arc<std::sync::Mutex<AsyncState>>,
+    }
+    impl AgentHost for AsyncRevealHost {
+        fn hello(&self) -> HelloInfo {
+            ScrollHost::default().hello()
+        }
+        fn snapshot(&self) -> UiTree {
+            let state = self.state.lock().unwrap();
+            let mut list = UiNode::new("list", "scroll", "List");
+            list.children
+                .push(UiNode::new("row-0", "listitem", "Row 0"));
+            if state.revealed {
+                list.children
+                    .push(UiNode::new("row-target", "listitem", "Target row"));
+            }
+            UiTree {
+                app: "async-scroll".into(),
+                platform: PlatformKind::Headless,
+                ready: true,
+                nodes: vec![list],
+                rev: Some(state.rev),
+            }
+        }
+        fn dispatch(&mut self, op: &Op) -> Result<DispatchResult, String> {
+            if matches!(op, Op::Scroll { .. }) {
+                let state = std::sync::Arc::clone(&self.state);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    let mut state = state.lock().unwrap();
+                    state.revealed = true;
+                    state.rev += 1;
+                });
+            }
+            Ok(DispatchResult::empty())
+        }
+    }
+    let host = TestHost::spawn(
+        AsyncRevealHost {
+            state: std::sync::Arc::new(std::sync::Mutex::new(AsyncState {
+                revealed: false,
+                rev: 0,
+            })),
+        },
+        None,
+    )
+    .unwrap();
+    let receipt = run(&host, &json_recipe(2)).expect("delayed smooth-scroll reveal");
+    assert_eq!(receipt.steps[0].result.as_ref().unwrap()["steps"], 1);
 }
 
 #[test]

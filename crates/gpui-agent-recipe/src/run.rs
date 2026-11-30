@@ -603,8 +603,14 @@ fn snapshot_scan(
     })
 }
 
-/// Settle time between a scroll request and the snapshot that reads its effect.
+/// Settle time formerly used between a scroll request and its snapshot.
+#[deprecated(note = "scroll_until now polls for a revision or signature change")]
 pub const SCROLL_UNTIL_SETTLE_MS: u64 = 50;
+/// Longest quiet window spent waiting for one scroll's effect before deciding
+/// the scroll did not move the container.
+pub const SCROLL_UNTIL_EFFECT_TIMEOUT_MS: u64 = 250;
+/// Interval between effect polls after one scroll.
+pub const SCROLL_UNTIL_EFFECT_POLL_MS: u64 = 10;
 /// Overall client-side budget for one bounded scroll loop.
 pub const MAX_SCROLL_UNTIL_ELAPSED_MS: u64 = 60_000;
 
@@ -621,11 +627,58 @@ fn scroll_failure(mut failure: CallFailure, until: &str, scrolls_done: u64) -> C
     failure
 }
 
+fn scroll_until_timeout(
+    until: &str,
+    scrolls_done: u64,
+    last_rev: Option<u64>,
+    budget_ms: u64,
+) -> CallFailure {
+    CallFailure::with_code(
+        format!(
+            "scroll_until `{until}` timed out after {budget_ms} ms and {scrolls_done} scroll steps; last snapshot revision {}",
+            last_rev.map_or_else(|| "none".into(), |rev| rev.to_string())
+        ),
+        gpui_agent::error_code::TIMEOUT,
+        Some(if scrolls_done == 0 {
+            DeliveryStatus::NotDelivered
+        } else {
+            DeliveryStatus::DeliveryUncertain
+        }),
+    )
+}
+
+fn check_scroll_until_budget(
+    started: Instant,
+    until: &str,
+    scrolls_done: u64,
+    last_rev: Option<u64>,
+    budget_ms: u64,
+) -> Result<(), CallFailure> {
+    if started.elapsed() >= Duration::from_millis(budget_ms) {
+        return Err(scroll_until_timeout(
+            until,
+            scrolls_done,
+            last_rev,
+            budget_ms,
+        ));
+    }
+    Ok(())
+}
+
 #[expect(clippy::too_many_lines, reason = "one bounded scrolling state machine")]
 fn scroll_until_step(
     client: &mut AgentClient,
     step: &PlannedStep,
     until: &str,
+) -> Result<Response, CallFailure> {
+    scroll_until_step_with_budget(client, step, until, MAX_SCROLL_UNTIL_ELAPSED_MS)
+}
+
+fn scroll_until_step_with_budget(
+    client: &mut AgentClient,
+    step: &PlannedStep,
+    until: &str,
+    budget_ms: u64,
 ) -> Result<Response, CallFailure> {
     let Op::Scroll {
         target,
@@ -667,6 +720,7 @@ fn scroll_until_step(
     let started = Instant::now();
     let first = snapshot_scan(client, container_target, &pattern)
         .map_err(|failure| scroll_failure(failure, until, 0))?;
+    check_scroll_until_budget(started, until, 0, first.rev, budget_ms)?;
     let success = |node: String, steps: u64, revision: Option<u64>| {
         let mut response = Response::ok("scroll_until");
         response.delivery_status = (steps > 0).then_some(DeliveryStatus::DeliveredVerified);
@@ -694,28 +748,29 @@ fn scroll_until_step(
     let mut still_steps = 0_u64;
     let mut scrolls_done = 0_u64;
     for step_index in 1..=max_steps {
-        if started.elapsed() >= Duration::from_millis(MAX_SCROLL_UNTIL_ELAPSED_MS) {
-            return Err(CallFailure::with_code(
-                format!(
-                    "scroll_until `{until}` timed out after {} ms and {scrolls_done} scroll steps; last snapshot revision {}",
-                    MAX_SCROLL_UNTIL_ELAPSED_MS,
-                    last_rev.map_or_else(|| "none".into(), |rev| rev.to_string())
-                ),
-                gpui_agent::error_code::TIMEOUT,
-                Some(if scrolls_done == 0 {
-                    DeliveryStatus::NotDelivered
-                } else {
-                    DeliveryStatus::DeliveryUncertain
-                }),
-            ));
-        }
+        check_scroll_until_budget(started, until, scrolls_done, last_rev, budget_ms)?;
         client
             .call(&scroll)
             .map_err(|failure| scroll_failure(failure, until, scrolls_done))?;
         scrolls_done = step_index;
-        std::thread::sleep(Duration::from_millis(SCROLL_UNTIL_SETTLE_MS));
-        let scan = snapshot_scan(client, container_target, &pattern)
-            .map_err(|failure| scroll_failure(failure, until, scrolls_done))?;
+        check_scroll_until_budget(started, until, scrolls_done, last_rev, budget_ms)?;
+
+        let effect_deadline =
+            Instant::now() + Duration::from_millis(SCROLL_UNTIL_EFFECT_TIMEOUT_MS);
+        let scan = loop {
+            let scan = snapshot_scan(client, container_target, &pattern)
+                .map_err(|failure| scroll_failure(failure, until, scrolls_done))?;
+            check_scroll_until_budget(started, until, scrolls_done, last_rev, budget_ms)?;
+            let effect_arrived =
+                scan.rev != last_rev || scan.signature != last_signature || scan.node.is_some();
+            if effect_arrived || Instant::now() >= effect_deadline {
+                break scan;
+            }
+            check_scroll_until_budget(started, until, scrolls_done, last_rev, budget_ms)?;
+            let remaining = effect_deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(SCROLL_UNTIL_EFFECT_POLL_MS)));
+            check_scroll_until_budget(started, until, scrolls_done, last_rev, budget_ms)?;
+        };
         last_rev = scan.rev;
         if let Some(node) = scan.node {
             return Ok(success(node, step_index, last_rev));
@@ -1305,6 +1360,123 @@ mod tests {
             idempotent: true,
             node_refs: BTreeSet::new(),
         }
+    }
+
+    struct BudgetHost {
+        scrolls: std::sync::atomic::AtomicUsize,
+        snapshots: std::sync::atomic::AtomicUsize,
+        scroll_sleep_ms: u64,
+    }
+
+    impl gpui_agent::host::AgentHost for BudgetHost {
+        fn hello(&self) -> gpui_agent::protocol::HelloInfo {
+            gpui_agent::protocol::HelloInfo {
+                protocol: gpui_agent::protocol::PROTOCOL_VERSION,
+                app: "budget".into(),
+                platform: gpui_agent::protocol::PlatformKind::Headless,
+                os: gpui_agent::protocol::host_os(),
+                ready: true,
+                deliveries: vec![DeliveryMode::Semantic],
+                auth: gpui_agent::protocol::HelloAuth::None,
+                bundle_id: None,
+                executable: None,
+                features: vec!["scroll".into()],
+                framework: None,
+                device: None,
+            }
+        }
+
+        fn snapshot(&self) -> gpui_agent::UiTree {
+            self.snapshots
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            gpui_agent::UiTree {
+                app: "budget".into(),
+                platform: gpui_agent::protocol::PlatformKind::Headless,
+                ready: true,
+                nodes: vec![gpui_agent::UiNode::new("list", "scroll", "List")],
+                rev: Some(0),
+            }
+        }
+
+        fn dispatch(&mut self, op: &Op) -> Result<gpui_agent::dispatch::DispatchResult, String> {
+            match op {
+                Op::Scroll { .. } => {
+                    self.scrolls
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(self.scroll_sleep_ms));
+                }
+                _ => {}
+            }
+            Ok(gpui_agent::dispatch::DispatchResult::empty())
+        }
+    }
+
+    fn budget_step() -> PlannedStep {
+        let mut step = write_step("find");
+        step.op = Op::Scroll {
+            target: Some("list".into()),
+            x: None,
+            y: None,
+            dx: 0.0,
+            dy: 1.0,
+        };
+        step.until = Some("row-target".into());
+        step.max_steps = Some(2);
+        step
+    }
+
+    #[test]
+    fn scroll_until_budget_is_checked_after_scroll_and_effect_waits() {
+        let host = gpui_agent::testing::TestHost::spawn(
+            BudgetHost {
+                scrolls: std::sync::atomic::AtomicUsize::new(0),
+                snapshots: std::sync::atomic::AtomicUsize::new(0),
+                scroll_sleep_ms: 30,
+            },
+            None,
+        )
+        .unwrap();
+        let mut client = host.client();
+        let error = scroll_until_step_with_budget(&mut client, &budget_step(), "row-target", 20)
+            .unwrap_err();
+        assert_eq!(error.error_code, gpui_agent::error_code::TIMEOUT);
+        let state_handle = host.host();
+        let state = state_handle.lock().unwrap();
+        assert_eq!(state.scrolls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            state.snapshots.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the post-scroll check runs before another snapshot"
+        );
+
+        drop(state);
+        let host = gpui_agent::testing::TestHost::spawn(
+            BudgetHost {
+                scrolls: std::sync::atomic::AtomicUsize::new(0),
+                snapshots: std::sync::atomic::AtomicUsize::new(0),
+                scroll_sleep_ms: 0,
+            },
+            None,
+        )
+        .unwrap();
+        let mut client = host.client();
+        let started = Instant::now();
+        let error = scroll_until_step_with_budget(&mut client, &budget_step(), "row-target", 25)
+            .unwrap_err();
+        assert_eq!(error.error_code, gpui_agent::error_code::TIMEOUT);
+        assert!(
+            started.elapsed() < Duration::from_millis(SCROLL_UNTIL_EFFECT_TIMEOUT_MS),
+            "effect polling must stop at the overall budget: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            host.host()
+                .lock()
+                .unwrap()
+                .scrolls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 
     #[test]
