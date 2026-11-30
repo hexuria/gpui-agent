@@ -969,14 +969,13 @@ pub fn lint_recipe(recipe: &Recipe, registry: &Registry) -> Vec<RecipeError> {
         .collect();
 
     for step in &recipe.steps {
-        let op_has_marker = serde_json::to_value(&step.op)
-            .is_ok_and(|value| {
-                let mut strings = Vec::new();
-                value_strings(&value, &mut strings);
-                strings
-                    .iter()
-                    .any(|text| text.contains(STEP_NODE_REF_MARKER))
-            });
+        let op_has_marker = serde_json::to_value(&step.op).is_ok_and(|value| {
+            let mut strings = Vec::new();
+            value_strings(&value, &mut strings);
+            strings
+                .iter()
+                .any(|text| text.contains(STEP_NODE_REF_MARKER))
+        });
         let until_has_marker = step
             .until
             .as_deref()
@@ -1148,7 +1147,15 @@ pub fn lint_recipe(recipe: &Recipe, registry: &Registry) -> Vec<RecipeError> {
         };
         for referenced in &node_refs {
             if params.contains(referenced.as_str()) && !all_ids.contains(referenced) {
-                continue;
+                errors.push(
+                    err(
+                        Code::InvalidStep,
+                        format!(
+                            "step `{referenced}` cannot be both a param and the name in `$...node`"
+                        ),
+                    )
+                    .at_step(&step.id),
+                );
             }
             if params.contains(referenced.as_str()) && all_ids.contains(referenced) {
                 errors.push(
@@ -1227,6 +1234,9 @@ pub fn lint_recipe(recipe: &Recipe, registry: &Registry) -> Vec<RecipeError> {
             }
             let mut left = BTreeSet::new();
             collect_placeholders_in_op(&kept, &mut left);
+            for placeholder in step.numeric_params.values() {
+                collect_placeholders(placeholder, &mut left);
+            }
             for name in left.iter().filter(|name| omittable.contains(name.as_str())) {
                 errors.push(
                     err(

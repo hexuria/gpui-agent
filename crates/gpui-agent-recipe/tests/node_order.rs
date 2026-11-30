@@ -103,3 +103,16 @@ fn step_id_that_is_also_a_param_is_refused() {
         "{error}"
     );
 }
+
+#[test]
+fn param_name_cannot_be_used_as_a_node_reference_without_a_step() {
+    let recipe = Recipe::from_json(
+        r#"{"name":"x","params":[{"name":"host","required":false}],"steps":[{"id":"s1","op":"type","target":"$host.node","text":"x"}]}"#,
+    )
+    .unwrap();
+    let error = compile_plan(&recipe, &BTreeMap::new(), &todo_registry()).unwrap_err();
+    assert!(
+        error.to_string().contains("cannot be both a param"),
+        "{error}"
+    );
+}

@@ -102,3 +102,13 @@ fn bound_numeric_recipe_serializes_numbers_not_templates() {
     assert_eq!(json["steps"][0]["y"], serde_json::json!(8.0));
     assert_eq!(json["steps"][0]["duration_ms"], serde_json::json!(750));
 }
+
+#[test]
+fn optional_numeric_param_without_default_is_refused_at_validation() {
+    let recipe = Recipe::from_json(
+        r#"{"name":"n","params":[{"name":"x","required":false}],"steps":[{"id":"a","op":"long_press","target":"field","x":"$x","duration_ms":1}]}"#,
+    )
+    .unwrap();
+    let error = compile_plan(&recipe, &BTreeMap::new(), &todo_registry()).unwrap_err();
+    assert!(error.to_string().contains("optional param `x`"), "{error}");
+}
