@@ -349,9 +349,12 @@ pub fn handle_request_cached(
         Op::Invoke { name, args } => {
             // A host that publishes a table is bound by it: an unknown
             // name, a missing required argument, an undeclared name or a
-            // mistyped value is refused here, before `dispatch` — the
-            // table the host serves is the table it is held to, never a
-            // listing its own dispatch ignores. An empty table is the
+            // mistyped top-level value is refused here, before `dispatch`
+            // — the table the host serves is the table it is held to,
+            // never a listing its own dispatch ignores. Embedded JSON
+            // Schemas stay metadata on this path: deep validation is
+            // recipe-side before send or app-side inside the handler,
+            // never central host dispatch. An empty table is the
             // legacy shape: hosts built before tables existed answer
             // invoke names the SDK knows nothing about (the 0.1 nsh
             // adapter's `press`/`scroll`/…), so nothing is checked and

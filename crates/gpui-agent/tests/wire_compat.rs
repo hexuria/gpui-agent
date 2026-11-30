@@ -58,6 +58,60 @@ fn invokes_response_shape_is_pinned() {
     assert!(InvokeSpec::table_from(None).is_err());
 }
 
+/// An argument `schema` is additive inside its row: rows without it keep
+/// the pinned bytes above, rows with it round-trip the JSON verbatim.
+#[test]
+fn invokes_response_embedded_schema_is_additive_and_lossless() {
+    use gpui_agent::invoke::{InvokeArg, InvokeArgType, InvokeSpec};
+
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"owner": {"type": "string"}},
+        "required": ["owner"],
+        "additionalProperties": false,
+    });
+    let table =
+        vec![InvokeSpec::new("x.save", "Save metadata.").with_arg(
+            InvokeArg::required("meta", InvokeArgType::Object).with_schema(schema.clone()),
+        )];
+    let wire = gpui_agent::invoke_table_json(&table);
+    assert_eq!(wire["invokes"][0]["args"][0]["schema"], schema);
+    let parsed = InvokeSpec::table_from(Some(&wire)).expect("schema rows parse");
+    assert_eq!(parsed, table);
+}
+
+/// `"schema": null` is not the absent spelling and not a JSON Schema:
+/// the wire refuses it rather than reading it as `None`. A row that
+/// leaves the key out keeps parsing to `None`.
+#[test]
+fn invokes_response_explicit_null_schema_is_refused() {
+    use gpui_agent::invoke::InvokeSpec;
+
+    let err = InvokeSpec::table_from(Some(&serde_json::json!({
+        "invokes": [{
+            "name": "x.save",
+            "description": "Save rows.",
+            "effects": [],
+            "idempotent": false,
+            "args": [{"name": "rows", "type": "array", "required": true, "schema": null}],
+        }],
+    })))
+    .unwrap_err();
+    assert!(err.contains("bad invokes response"), "{err}");
+
+    let parsed = InvokeSpec::table_from(Some(&serde_json::json!({
+        "invokes": [{
+            "name": "x.save",
+            "description": "Save rows.",
+            "effects": [],
+            "idempotent": false,
+            "args": [{"name": "rows", "type": "array", "required": true}],
+        }],
+    })))
+    .expect("absent schema parses");
+    assert_eq!(parsed[0].args[0].schema, None);
+}
+
 #[test]
 fn request_bytes_are_pinned() {
     let cases: [(Op, &str); 20] = [

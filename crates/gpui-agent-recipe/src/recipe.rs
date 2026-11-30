@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::error::{RecipeError, RecipeErrorCode, err};
 use crate::param::Param;
 use crate::registry::Registry;
-use crate::schema::{OpSchema, SchemaKind};
+use crate::schema::{OpSchema, SchemaKind, compile_embedded_schema};
 
 /// Recipe document version (not the wire protocol version).
 pub const RECIPE_FORMAT_VERSION: u32 = 1;
@@ -697,10 +697,39 @@ fn value_strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
 }
 
 fn without_step_node_refs(input: &str, step_ids: &BTreeSet<String>) -> String {
-    let mut out = input.to_string();
-    for id in step_ids {
-        out = out.replace(&format!("${id}.node"), "");
-        out = out.replace(&format!("${{{id}}}.node"), "");
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // Preserve the escape pair exactly: the placeholder scanner will
+        // skip it as literal text, and the reference parser must not look
+        // through the first dollar at the second one.
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'$') {
+            out.push_str("$$");
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$'
+            && let Some((name, next)) = parse_placeholder_bytes(bytes, i)
+            && bytes[next..].starts_with(b".node")
+        {
+            let after = next + ".node".len();
+            if !node_suffix_continues_ident(bytes, after)
+                && (step_ids.is_empty() || step_ids.contains(name))
+            {
+                // Remove only a syntactically complete reference. A suffix
+                // such as `$find.nodesuffix` is the placeholder `$find`
+                // followed by ordinary text, not a reference to `find`.
+                i = after;
+                continue;
+            }
+        }
+        let ch = input[i..]
+            .chars()
+            .next()
+            .expect("byte index is a char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -1318,10 +1347,18 @@ pub fn lint_recipe(recipe: &Recipe, registry: &Registry) -> Vec<RecipeError> {
 }
 
 /// Check `args` against an invoke schema: every required arg present, no
-/// arg the schema does not declare, and declared types respected.
+/// arg the schema does not declare, declared top-level types respected,
+/// and embedded JSON Schemas applied to the values they describe.
 ///
-/// Unbound (`bound == false`) strings that still hold a `$placeholder`
-/// are not type-checked; [`coerce_invoke_args`] types them at bind time.
+/// Unbound (`bound == false`) top-level strings that still hold a
+/// `$placeholder` are not type-checked; [`coerce_invoke_args`] types them
+/// at bind time. A value containing a `$placeholder` anywhere nested keeps
+/// its top-level type check but skips deep validation until binding.
+/// Nested placeholders are never deep-coerced: they remain strings after
+/// substitution unless the app interprets them itself. A value containing
+/// a `$step.node` reference — either spelling — skips deep validation in
+/// both passes: the runner binds references only once the referenced step
+/// has executed, after every validation pass.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "one flag: whether params are already bound"
@@ -1379,6 +1416,9 @@ pub(crate) fn check_invoke_args(
                 }
             ));
         };
+        // Existing top-level behavior: only a top-level string that is
+        // still a placeholder skips the type check before binding. A
+        // nested placeholder does not excuse the outer value's type.
         if !bound && value.as_str().is_some_and(string_has_placeholder) {
             continue;
         }
@@ -1389,13 +1429,66 @@ pub(crate) fn check_invoke_args(
             "bool" | "boolean" => value.is_boolean(),
             "object" => value.is_object(),
             "array" => value.is_array(),
-            _ => true,
+            "any" => true,
+            // `OpSchema::validate` refuses unknown spellings before a
+            // schema reaches the registry. Fail closed here too rather
+            // than silently disabling the check for a hand-built schema.
+            _ => false,
         };
         if !ok {
             return Err(format!(
                 "invoke `{}` arg `{name}` must be {}, got {value}",
                 schema.name, spec.ty
             ));
+        }
+        // A `$param` anywhere inside the value still stands in for text
+        // the recipe does not know yet. Deep validation waits for the
+        // bound check; the top-level type above has still been enforced.
+        if !bound && value_has_placeholder(value) {
+            continue;
+        }
+        if let Some(embedded) = &spec.schema {
+            // Before binding, an unmarked `$step.node` is the author's
+            // runtime-dynamic spelling. After binding, only the
+            // marker-prefixed form is dynamic: escaped text and `--set`
+            // values that merely look like `$step.node` are literal user
+            // data the runner will not substitute. The runner binds real
+            // references only once the referenced step has executed — after every
+            // validation pass — so deep validation skips the value rather
+            // than rejecting the reference text as schema-shaped data.
+            // The outer type check above still ran: substitution is
+            // textual, so the reference can only ever stand inside a
+            // string.
+            let runtime_dynamic = if bound {
+                value_has_marked_step_node_ref(value)
+            } else {
+                value_has_step_node_ref(value)
+            };
+            if runtime_dynamic {
+                continue;
+            }
+            // Registered schemas carry the compiled validator in their
+            // cache (populated at insert/merge/conversion); a hand-built
+            // schema that never entered a registry compiles here instead.
+            let validator = match spec.compiled_validator() {
+                Some(cached) => std::sync::Arc::clone(cached),
+                None => {
+                    std::sync::Arc::new(compile_embedded_schema(embedded).map_err(|error| {
+                        format!(
+                            "invoke `{}` arg `{name}` has an invalid embedded JSON Schema: {error}",
+                            schema.name
+                        )
+                    })?)
+                }
+            };
+            if let Err(error) = validator.validate(value) {
+                return Err(format!(
+                    "invoke `{}` arg `{name}` fails its JSON Schema at `{}`: {}",
+                    schema.name,
+                    error.instance_path(),
+                    error.masked()
+                ));
+            }
         }
     }
     Ok(())
@@ -1588,6 +1681,51 @@ fn collect_placeholders_in_value(value: &Value, out: &mut BTreeSet<String>) {
             }
         }
         _ => {}
+    }
+}
+
+/// True when any string inside `value` contains a recipe `$param`
+/// placeholder. Escaped `$$` text is literal, exactly as in substitution.
+fn value_has_placeholder(value: &Value) -> bool {
+    match value {
+        Value::String(text) => string_has_placeholder(text),
+        Value::Array(items) => items.iter().any(value_has_placeholder),
+        Value::Object(map) => map.values().any(value_has_placeholder),
+        _ => false,
+    }
+}
+
+/// True when any string inside `value` refers to a step's result node,
+/// in either spelling: the unmarked `$step.node` an author writes, or
+/// the [`STEP_NODE_REF_MARKER`]-prefixed form param substitution rewrites
+/// it into. The marker is reserved (lint refuses it in recipes,
+/// [`apply_params`] in `--set` values), so its presence always means a
+/// reference substitution left behind, never user data. Escaped `$$`
+/// text is literal and does not count, exactly as in substitution.
+fn value_has_step_node_ref(value: &Value) -> bool {
+    match value {
+        Value::String(text) => {
+            text.contains(STEP_NODE_REF_MARKER)
+                || !step_node_refs_in_text(text, &BTreeSet::new()).is_empty()
+        }
+        Value::Array(items) => items.iter().any(value_has_step_node_ref),
+        Value::Object(map) => map.values().any(value_has_step_node_ref),
+        _ => false,
+    }
+}
+
+/// True when any string inside `value` carries the private step-node
+/// marker. After params are bound this is the only runtime-dynamic
+/// spelling: genuine references were marked before substitution, while
+/// an escaped `$$step.node` collapsed to literal `$step.node` and a
+/// `--set` value containing that text is user data the runner will not
+/// substitute.
+fn value_has_marked_step_node_ref(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains(STEP_NODE_REF_MARKER),
+        Value::Array(items) => items.iter().any(value_has_marked_step_node_ref),
+        Value::Object(map) => map.values().any(value_has_marked_step_node_ref),
+        _ => false,
     }
 }
 
@@ -4024,6 +4162,143 @@ assert todo-item-1 name=$title checked=false
             assert!(unknown.contains("no arg `other`"), "{unknown}");
             assert!(unknown.contains("label, target"), "{unknown}");
         }
+    }
+
+    /// A hand-built schema that never entered a registry has no compiled
+    /// cache: the check compiles the embedded schema itself, with the
+    /// same outcome as the cached path.
+    #[test]
+    fn hand_built_schemas_fall_back_to_compiling_at_check_time() {
+        let schema: OpSchema = serde_json::from_value(json!({
+            "name": "x.save",
+            "kind": "invoke",
+            "description": "save",
+            "args": {"rows": {"type": "array", "schema": {"type": "array", "items": {"type": "integer"}}}},
+        }))
+        .unwrap();
+        let spec = &schema.args.as_ref().unwrap()["rows"];
+        assert!(spec.compiled.is_none(), "no registry, no cache");
+        for bound in [false, true] {
+            check_invoke_args(&schema, &json!({"rows": [1, 2]}), bound)
+                .expect("valid rows pass the fallback compile");
+            let err = check_invoke_args(&schema, &json!({"rows": ["x"]}), bound).unwrap_err();
+            assert!(err.contains("fails its JSON Schema"), "{err}");
+        }
+        // …and a hand-built schema whose embedded schema does not compile
+        // reports the compile error at check time, exactly as before.
+        let broken: OpSchema = serde_json::from_value(json!({
+            "name": "x.save",
+            "kind": "invoke",
+            "description": "save",
+            "args": {"rows": {"type": "array", "schema": {"type": "strng"}}},
+        }))
+        .unwrap();
+        let err = check_invoke_args(&broken, &json!({"rows": [1]}), true).unwrap_err();
+        assert!(err.contains("invalid embedded JSON Schema"), "{err}");
+    }
+
+    #[test]
+    fn node_ref_suffixes_and_escapes_keep_their_placeholder_meaning() {
+        // `$find.nodesuffix` is not a node reference: the identifier
+        // continuation means `$find` remains an ordinary placeholder and
+        // must be declared as a param. A blind string replacement would
+        // delete `$find.node` and misreport the remainder as `$suffix`.
+        let json = r#"{"name":"x","steps":[
+            {"id":"find","op":"scroll_until","target":"list","until":"row","dy":1},
+            {"id":"write","op":"type","target":"field","text":"$find.nodesuffix"}
+        ]}"#;
+        assert_eq!(code(json), RecipeErrorCode::InvalidParam);
+        let err = validate_recipe(&Recipe::from_json(json).unwrap(), &todo_registry()).unwrap_err();
+        assert!(err.to_string().contains("$find"), "{err}");
+        assert!(!err.to_string().contains("$suffix"), "{err}");
+
+        // Escaping makes the whole spelling literal, so no `$find` param is
+        // required; after binding exactly one dollar survives.
+        let json = r#"{"name":"x","steps":[
+            {"id":"find","op":"scroll_until","target":"list","until":"row","dy":1},
+            {"id":"write","op":"type","target":"field","text":"$$find.nodesuffix"}
+        ]}"#;
+        let recipe = Recipe::from_json(json).unwrap();
+        validate_recipe(&recipe, &todo_registry()).unwrap();
+        let bound = apply_params(&recipe, &BTreeMap::new()).unwrap();
+        let Op::Type { text, .. } = &bound.steps[1].op else {
+            panic!("type")
+        };
+        assert_eq!(text, "$find.nodesuffix");
+    }
+
+    /// Before binding, `$step.node` is the author's runtime-dynamic
+    /// spelling and deep validation skips it. After binding, real references
+    /// carry the private marker; unmarked text that merely looks like one is
+    /// literal user data and must still satisfy the embedded schema.
+    #[test]
+    fn step_node_refs_skip_deep_validation_only_when_runtime_dynamic() {
+        let schema: OpSchema = serde_json::from_value(json!({
+            "name": "x.save",
+            "kind": "invoke",
+            "description": "save",
+            "args": {
+                "meta": {
+                    "type": "object",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"node": {"type": "string", "pattern": "^[a-z0-9-]+$"}},
+                        "required": ["node"],
+                        "additionalProperties": false,
+                    },
+                },
+                "tags": {
+                    "type": "array",
+                    "schema": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9-]+$"}},
+                },
+            },
+        }))
+        .unwrap();
+
+        // Unmarked references are dynamic in the source pass: binding may
+        // mark them before the runner substitutes them. After binding the
+        // same unmarked spelling is literal data (escaped text or a `--set`
+        // value) and no longer earns the skip.
+        for value in [
+            json!({"meta": {"node": "$find.node"}}),
+            json!({"meta": {"node": "${find}.node"}}),
+            json!({"tags": ["a", "$find.node"]}),
+        ] {
+            check_invoke_args(&schema, &value, false)
+                .unwrap_or_else(|err| panic!("{value} unbound must skip deep validation: {err}"));
+            let err = check_invoke_args(&schema, &value, true).unwrap_err();
+            assert!(
+                err.contains("fails its JSON Schema"),
+                "{value} bound must validate as literal data: {err}"
+            );
+        }
+
+        // The private marker is the one post-binding runtime-dynamic
+        // spelling, wherever it sits inside the value.
+        for value in [
+            json!({"meta": {"node": format!("{STEP_NODE_REF_MARKER}$find.node")}}),
+            json!({"tags": [format!("prefix {STEP_NODE_REF_MARKER}$find.node")]}),
+        ] {
+            for bound in [false, true] {
+                check_invoke_args(&schema, &value, bound).unwrap_or_else(|err| {
+                    panic!("{value} bound={bound} must skip deep validation: {err}")
+                });
+            }
+        }
+
+        // A value without a reference is still deep-validated …
+        let err =
+            check_invoke_args(&schema, &json!({"meta": {"node": "HAS CAPS"}}), true).unwrap_err();
+        assert!(err.contains("fails its JSON Schema"), "{err}");
+        // …and an escaped `$$find.node` is literal text, not a reference:
+        // it does not earn the skip and fails its pattern.
+        let err = check_invoke_args(&schema, &json!({"meta": {"node": "$$find.node"}}), true)
+            .unwrap_err();
+        assert!(err.contains("fails its JSON Schema"), "{err}");
+        // The outer type check is not skipped either: substitution is
+        // textual, so a reference can only ever stand inside a string.
+        let err = check_invoke_args(&schema, &json!({"meta": "$find.node"}), true).unwrap_err();
+        assert!(err.contains("must be object"), "{err}");
     }
 
     /// One bad `needs` entry does not hide a cycle elsewhere, and is not

@@ -142,6 +142,26 @@ impl AgentHost for MyStore {
 }
 ```
 
+An argument whose contents have a stable shape may carry a standard JSON
+Schema as additive metadata:
+
+```rust
+InvokeArg::required("rows", InvokeArgType::Array).with_schema(serde_json::json!({
+    "type": "array",
+    "items": {"type": "object", "required": ["id"]},
+}))
+```
+
+That schema round-trips over `invokes` and into the exported schema file.
+`gpui-agent-recipe` compiles it when the schema row loads and validates
+recipe values with it. It is still not applied by the live pre-dispatch
+gate: deep/runtime validation is recipe-side before send or app-side in
+your handler. Use self-contained schemas; the recipe validator builds
+offline (network/file `$ref`s fail to compile, though internal `#/…`
+references work) and bounds regex backtracking, so a hostile `pattern`
+errors rather than stalls validation. `"schema": null` is rejected on
+the wire — leave the key out for an argument without one.
+
 Four things read that one declaration:
 
 1. **The wire listing.** The shared dispatch answers the read-only
@@ -152,13 +172,14 @@ Four things read that one declaration:
    `check_invoke_args` against `invokes()` for you, before
    `host.dispatch` sees the call: an unknown name, a missing required
    argument, an undeclared name (a typo never reaches the handler as a
-   silent no-op), a mistyped value — all refused before anything runs.
-   The table you serve is therefore the table you are held to; you
-   cannot publish rows your dispatch does not follow. What runs after
-   the gate stays yours: handler bodies live in your own `dispatch`,
+   silent no-op), a mistyped **top-level** value — all refused before
+   anything runs. The table you serve is therefore the table you are held
+   to; you cannot publish rows your dispatch does not follow. What runs
+   after the gate stays yours: handler bodies live in your own `dispatch`,
    reading and validating values — the table is metadata plus the
-   names-and-types gate, deliberately **not** a closure-registration
-   dispatch mechanism. If your `dispatch` is also called directly
+   names-and-top-level-types gate, deliberately **not** a
+   closure-registration dispatch mechanism, and deliberately **not** a
+   deep JSON Schema validator. If your `dispatch` is also called directly
    in-process, put the same helper (`gpui_agent::check_invoke_args`)
    at the top of your `invoke` handler, against the same one table, so
    the two paths cannot diverge — the demo host does exactly this.
@@ -166,8 +187,9 @@ Four things read that one declaration:
    `gpui_agent_recipe::schema_file_json_from_invoke_table(&table)`
    exports the `{"schemas":[…]}` shape `--schema` reads, so editors and
    CI keep working with no app running. It is a `Result`: a row naming a
-   protocol op or repeating an argument name is refused rather than
-   written into a file that would misvalidate the invoke it describes.
+   protocol op, repeating an argument name, or carrying an embedded schema
+   this build cannot compile is refused rather than written into a file
+   that would misvalidate the invoke it describes.
    Pin it with a test that
    compares the export against the committed file — a file that drifts
    from the table fails the test, instead of failing your agents. (The

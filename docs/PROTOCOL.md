@@ -66,7 +66,7 @@ servers close on bad JSON the same way.
 | `keybindings` | | List `{id, chord, scope, dangerous}`. Alias `keybinding.list`. |
 | `assert` | `target`, optional `name`/`value`/`view`/`role`/`checked`/`exists`/`visible`/`in_viewport`/`state`/`states` | Check snapshot fields. `exists` is tree presence. `visible` is host-declared. `in_viewport` is geometry (see below). |
 | `invoke` | `name`, `args` | Named host command **defined by the app** |
-| `invokes` | | List the host's declared invoke table: `{"invokes":[{name, description, effects, idempotent, args}…]}`. Read-only; a host without a table refuses with `unsupported_op` and omits `invokes` from `hello.features`, so clients fall back to schema files |
+| `invokes` | | List the host's declared invoke table: `{"invokes":[{name, description, effects, idempotent, args}…]}`. Arg rows are `{name,type,required}` plus optional additive `schema` (a standard JSON Schema value, object or boolean — an explicit `null` is rejected, leave the key out). Read-only; a host without a table refuses with `unsupported_op` and omits `invokes` from `hello.features`, so clients fall back to schema files |
 | `wait` | optional `timeout_ms` | `None`: immediate hello (even if `ready: false`). `Some(ms)`: poll `hello.ready` until true or `wait timed out` (sleep ≤ 10 ms between polls) |
 | `wait_until` | `timeout_ms`, same fields as `assert` | Poll `assert` until ok or `wait_until timed out: …`. **Not** a `wait` extension — `wait` stays ready/paint only. |
 | `screenshot` | optional `path`, optional `mode` (`viewport` \| `scrolled`, default **viewport**), optional `target`, optional `max_height_px` | Observe-only PNG of the **app surface**. Host writes `path` locally (not on the NDJSON line). Default `mode=viewport` is unchanged: the painted window. `mode=scrolled` requires `target` (stable scroll-view id): the host sets scroll offset, waits for paint, captures tiles, stitches, and restores the original offset (semantic scroll API — **not** OS HID / virtual wheel). Headless / daemon / default GUI client / Linux / Windows return `screenshot_unavailable` instead of a fake image (including scrolled). macOS `todo --features embedded-host` writes **this window** via `screencapture -l` (Screen Recording); scrolled stitches those tiles. Never the full desktop. Offscreen `render_to_image` is out of MVP. |
@@ -591,12 +591,14 @@ or repeating an argument name is refused there. App-prefixed names
 in its invoke table (`AgentHost::invokes`); the read-only `invokes` op
 serves that declaration, and the shared dispatch holds the host to it —
 an `invoke` call the rows do not admit (unknown name, missing required
-argument, undeclared argument, mistyped value) is refused before the
-host's `dispatch` runs. A host without a table (the default) is
-unchecked: `invoke` calls pass to `dispatch` exactly as they did before
-tables existed. What runs after the gate stays app-owned — the table is
-metadata plus the names-and-types gate, not a dispatch mechanism. The
-sample todo host's table:
+argument, undeclared argument, mistyped top-level value) is refused
+before the host's `dispatch` runs. A host without a table (the default)
+is unchecked: `invoke` calls pass to `dispatch` exactly as they did
+before tables existed. What runs after the gate stays app-owned — the
+table is metadata plus the names-and-top-level-types gate, not a
+dispatch mechanism. Optional argument `schema` values are wire/export
+metadata for recipe-side validation; the live gate does not compile or
+apply them. The sample todo host's table:
 
 | Name | Args | Result |
 | --- | --- | --- |

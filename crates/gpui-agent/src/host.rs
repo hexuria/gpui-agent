@@ -67,12 +67,14 @@ pub trait AgentHost: Send {
     /// dispatch answers the `invokes` op with it (`dispatch` never sees
     /// that op) and refuses any `invoke` call the table does not admit —
     /// an unknown name, a missing required argument, an undeclared
-    /// argument, a mistyped value — before `dispatch` runs. The table
-    /// the host serves is therefore the table it is held to. What runs
-    /// after the gate stays app-owned: handler bodies live in
-    /// [`Self::dispatch`], reading and validating values themselves —
-    /// the table is metadata plus the names-and-types gate, never a
-    /// dispatch mechanism.
+    /// argument, a mistyped top-level value — before `dispatch` runs.
+    /// The table the host serves is therefore the table it is held to.
+    /// What runs after the gate stays app-owned: handler bodies live in
+    /// [`Self::dispatch`], reading and validating values themselves.
+    /// Embedded argument JSON Schemas are published for recipe-side
+    /// validation and schema-file export; this live gate deliberately
+    /// remains names and top-level types only, never deep validation.
+    /// The table is metadata plus that gate, never a dispatch mechanism.
     fn invokes(&self) -> Vec<crate::invoke::InvokeSpec> {
         Vec::new()
     }
