@@ -150,6 +150,15 @@ impl Serialize for RecipeStep {
         if let Some(max_steps) = self.max_steps {
             object.insert("max_steps".into(), Value::from(max_steps));
         }
+        for (path, placeholder) in &self.numeric_params {
+            if let Some((outer, inner)) = path.split_once('.') {
+                if let Some(nested) = object.get_mut(outer).and_then(Value::as_object_mut) {
+                    nested.insert(inner.into(), Value::String(placeholder.clone()));
+                }
+            } else {
+                object.insert(path.clone(), Value::String(placeholder.clone()));
+            }
+        }
         value.serialize(serializer)
     }
 }
@@ -3715,6 +3724,39 @@ assert todo-item-1 name=$title checked=false
         ] {
             assert_eq!(bind(&recipe, &pairs).unwrap_err().code, code, "{pairs:?}");
         }
+    }
+
+    #[test]
+    fn numeric_placeholders_survive_recipe_step_serialization() {
+        let recipe = |step: Value| {
+            Recipe::from_value(&serde_json::json!({"name": "t", "steps": [step]}))
+                .unwrap()
+                .steps
+                .remove(0)
+        };
+        let step = recipe(serde_json::json!({
+            "id": "press", "op": "press", "target": "button",
+            "dx": "$dx", "dy": "$dy", "within": {"x": "$wx", "y": "$wy"},
+        }));
+        let value = serde_json::to_value(&step).unwrap();
+        assert_eq!(value["dx"], "$dx");
+        assert_eq!(value["dy"], "$dy");
+        assert_eq!(value["within"]["x"], "$wx");
+        assert_eq!(value["within"]["y"], "$wy");
+
+        let typed = recipe(serde_json::json!({
+            "id": "type", "op": "type", "target": "field", "text": "x",
+            "duration_ms": "$duration", "key_delay_ms": "$delay",
+        }));
+        let value = serde_json::to_value(&typed).unwrap();
+        assert_eq!(value["duration_ms"], "$duration");
+        assert_eq!(value["key_delay_ms"], "$delay");
+
+        let until = recipe(serde_json::json!({
+            "id": "scan", "op": "scroll_until", "target": "list", "until": "row",
+            "max_steps": "$steps",
+        }));
+        assert_eq!(serde_json::to_value(&until).unwrap()["max_steps"], "$steps");
     }
 
     #[test]
