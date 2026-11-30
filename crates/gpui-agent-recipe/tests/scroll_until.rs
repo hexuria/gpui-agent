@@ -85,8 +85,8 @@ fn json_recipe(max_steps: u64) -> Recipe {
     .unwrap()
 }
 
-fn run(
-    host: &TestHost<ScrollHost>,
+fn run<H: AgentHost>(
+    host: &TestHost<H>,
     recipe: &Recipe,
 ) -> Result<gpui_agent_recipe::Receipt, RunError> {
     let plan = compile_plan(recipe, &BTreeMap::new(), &todo_registry()).unwrap();
@@ -100,6 +100,63 @@ fn found_after_two_scroll_steps() {
     let receipt = run(&host, &json_recipe(5)).expect("run");
     assert_eq!(receipt.steps[0].result.as_ref().unwrap()["steps"], 2);
     assert_eq!(host.host().lock().unwrap().scrolls, 2);
+}
+
+#[test]
+fn smooth_scroll_reveal_is_polled_until_revision_or_signature_changes() {
+    struct AsyncState {
+        revealed: bool,
+        rev: u64,
+    }
+    struct AsyncRevealHost {
+        state: std::sync::Arc<std::sync::Mutex<AsyncState>>,
+    }
+    impl AgentHost for AsyncRevealHost {
+        fn hello(&self) -> HelloInfo {
+            ScrollHost::default().hello()
+        }
+        fn snapshot(&self) -> UiTree {
+            let state = self.state.lock().unwrap();
+            let mut list = UiNode::new("list", "scroll", "List");
+            list.children
+                .push(UiNode::new("row-0", "listitem", "Row 0"));
+            if state.revealed {
+                list.children
+                    .push(UiNode::new("row-target", "listitem", "Target row"));
+            }
+            UiTree {
+                app: "async-scroll".into(),
+                platform: PlatformKind::Headless,
+                ready: true,
+                nodes: vec![list],
+                rev: Some(state.rev),
+            }
+        }
+        fn dispatch(&mut self, op: &Op) -> Result<DispatchResult, String> {
+            if matches!(op, Op::Scroll { .. }) {
+                let state = std::sync::Arc::clone(&self.state);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    let mut state = state.lock().unwrap();
+                    state.revealed = true;
+                    state.rev += 1;
+                });
+            }
+            Ok(DispatchResult::empty())
+        }
+    }
+    let host = TestHost::spawn(
+        AsyncRevealHost {
+            state: std::sync::Arc::new(std::sync::Mutex::new(AsyncState {
+                revealed: false,
+                rev: 0,
+            })),
+        },
+        None,
+    )
+    .unwrap();
+    let receipt = run(&host, &json_recipe(2)).expect("delayed smooth-scroll reveal");
+    assert_eq!(receipt.steps[0].result.as_ref().unwrap()["steps"], 1);
 }
 
 #[test]
@@ -118,6 +175,7 @@ fn already_visible_scrolls_zero_times() {
     let host = host(Some(0));
     let receipt = run(&host, &json_recipe(5)).expect("run");
     assert_eq!(receipt.steps[0].result.as_ref().unwrap()["steps"], 0);
+    assert_eq!(receipt.steps[0].delivery_status, None);
     assert_eq!(host.host().lock().unwrap().scrolls, 0);
 }
 
@@ -251,6 +309,87 @@ fn run_geometry(host: &TestHost<GeometryHost>) -> Result<gpui_agent_recipe::Rece
     let plan = compile_plan(&json_recipe(2), &BTreeMap::new(), &todo_registry()).unwrap();
     let mut client = host.client();
     run_plan(&mut client, &plan, &RunOptions::new())
+}
+
+struct StaticContainerHost {
+    roots: Vec<UiNode>,
+}
+
+impl AgentHost for StaticContainerHost {
+    fn hello(&self) -> HelloInfo {
+        ScrollHost::default().hello()
+    }
+
+    fn snapshot(&self) -> UiTree {
+        UiTree {
+            app: "containers".into(),
+            platform: PlatformKind::Headless,
+            ready: true,
+            nodes: self.roots.clone(),
+            rev: Some(0),
+        }
+    }
+
+    fn dispatch(&mut self, _op: &Op) -> Result<DispatchResult, String> {
+        Ok(DispatchResult::empty())
+    }
+}
+
+fn run_static_container(roots: Vec<UiNode>) -> Result<gpui_agent_recipe::Receipt, RunError> {
+    let host = TestHost::spawn(StaticContainerHost { roots }, None).unwrap();
+    let plan = compile_plan(&json_recipe(1), &BTreeMap::new(), &todo_registry()).unwrap();
+    let mut client = host.client();
+    run_plan(&mut client, &plan, &RunOptions::new())
+}
+
+fn visible_list(id: &str, name: &str) -> UiNode {
+    let mut list = UiNode::new(id, "scroll", name);
+    list.children
+        .push(UiNode::new("row-target", "listitem", "Target row"));
+    list
+}
+
+#[test]
+fn container_lookup_prefers_visible_stable_ids_and_skips_hidden_containers() {
+    let shadow = UiNode::new("shadow", "group", "list");
+    assert!(
+        run_static_container(vec![shadow, visible_list("list", "List")]).is_ok(),
+        "a visible node merely named `list` must not shadow the stable id"
+    );
+
+    let mut hidden = visible_list("list", "Hidden list");
+    hidden.visible = false;
+    assert!(
+        run_static_container(vec![hidden, visible_list("list", "List")]).is_ok(),
+        "a hidden container with the right id must not shadow the visible one"
+    );
+}
+
+#[test]
+fn duplicate_visible_container_names_are_ambiguous() {
+    let first = visible_list("first", "menu");
+    let second = visible_list("second", "menu");
+    let recipe = Recipe::from_json(
+        r#"{"name":"scroll","steps":[{"id":"s1","op":"scroll_until","target":"menu","until":"row-target","dy":120,"max_steps":1}]}"#,
+    )
+    .unwrap();
+    let host = TestHost::spawn(
+        StaticContainerHost {
+            roots: vec![first, second],
+        },
+        None,
+    )
+    .unwrap();
+    let plan = compile_plan(&recipe, &BTreeMap::new(), &todo_registry()).unwrap();
+    let mut client = host.client();
+    let Err(RunError::Step {
+        error, error_code, ..
+    }) = run_plan(&mut client, &plan, &RunOptions::new())
+    else {
+        panic!("duplicate names must not choose the first container")
+    };
+    assert!(error.contains("ambiguous"), "{error}");
+    assert_eq!(error_code, gpui_agent::error_code::BAD_REQUEST);
 }
 
 #[test]

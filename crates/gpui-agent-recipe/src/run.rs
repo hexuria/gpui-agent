@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,7 @@ use thiserror::Error;
 
 use crate::plan::{Plan, PlannedStep};
 use crate::receipt::{RECEIPT_FORMAT_VERSION, Receipt, ScreenshotReceipt, StepReceipt};
+use crate::recipe::STEP_NODE_REF_MARKER;
 use crate::schema::Effect;
 
 /// Why a plan run stopped before completing.
@@ -230,7 +231,7 @@ pub fn run_plan(
         if wave_can_pipeline(&wave_steps, screenshots) {
             let mut effective_ops = Vec::with_capacity(wave_steps.len());
             for step in &wave_steps {
-                match substitute_step_nodes(&step.op, &result_nodes) {
+                match substitute_step_nodes(&step.op, &result_nodes, &step.node_refs) {
                     Ok(op) => effective_ops.push(op),
                     Err(failure) => {
                         receipt.ok = false;
@@ -322,22 +323,23 @@ pub fn run_plan(
             let step_started = Instant::now();
             shot_index += 1;
             let mut effective_step = step.clone();
-            effective_step.op = match substitute_step_nodes(&step.op, &result_nodes) {
-                Ok(op) => op,
-                Err(failure) => {
-                    receipt.ok = false;
-                    receipt.elapsed_ms =
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    return Err(RunError::Step {
-                        id: step.id.clone(),
-                        error: failure.error,
-                        error_code: failure.error_code,
-                        receipt: Box::new(receipt),
-                    });
-                }
-            };
+            effective_step.op =
+                match substitute_step_nodes(&step.op, &result_nodes, &step.node_refs) {
+                    Ok(op) => op,
+                    Err(failure) => {
+                        receipt.ok = false;
+                        receipt.elapsed_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        return Err(RunError::Step {
+                            id: step.id.clone(),
+                            error: failure.error,
+                            error_code: failure.error_code,
+                            receipt: Box::new(receipt),
+                        });
+                    }
+                };
             if let Some(until) = &mut effective_step.until {
-                *until = substitute_step_nodes_in_until(until, &result_nodes);
+                *until = substitute_step_nodes_in_until(until, &result_nodes, &step.node_refs);
             }
             match send_step(client, &effective_step) {
                 Ok(resp) => {
@@ -463,13 +465,43 @@ struct UntilScan {
     signature: u64,
 }
 
-fn find_container<'a>(node: &'a UiNode, target: &str) -> Option<&'a UiNode> {
-    if node.id == target || node.name == target {
-        return Some(node);
+fn collect_container_matches<'a>(node: &'a UiNode, target: &str, matches: &mut Vec<&'a UiNode>) {
+    if !node.visible {
+        return;
     }
-    node.children
+    if node.id == target || node.name == target {
+        matches.push(node);
+    }
+    for child in &node.children {
+        collect_container_matches(child, target, matches);
+    }
+}
+
+/// Find the visible container named by `target`. Stable ids outrank visible
+/// names, and repeated matches are ambiguous instead of first-depth-first luck.
+fn find_container<'a>(roots: &'a [UiNode], target: &str) -> Result<Option<&'a UiNode>, String> {
+    let mut matches = Vec::new();
+    for root in roots {
+        collect_container_matches(root, target, &mut matches);
+    }
+    let ids: Vec<&UiNode> = matches
         .iter()
-        .find_map(|child| find_container(child, target))
+        .copied()
+        .filter(|node| node.id == target)
+        .collect();
+    let (kind, candidates) = if ids.is_empty() {
+        ("name", matches)
+    } else {
+        ("id", ids)
+    };
+    match candidates.as_slice() {
+        [] => Ok(None),
+        [node] => Ok(Some(*node)),
+        many => Err(format!(
+            "scroll_until container `{target}` is ambiguous: {} visible {kind} matches",
+            many.len()
+        )),
+    }
 }
 
 fn bounds_inside_container(node: &UiNode, container: &UiNode) -> bool {
@@ -547,22 +579,24 @@ fn snapshot_scan(
         .tree
         .as_ref()
         .ok_or_else(|| CallFailure::from_message("scroll_until snapshot carried no tree"))?;
-    let container = tree
-        .nodes
-        .iter()
-        .find_map(|node| find_container(node, target))
-        .ok_or_else(|| {
-            CallFailure::with_code(
-                format!("scroll_until container `{target}` is not in the snapshot"),
+    let container = match find_container(&tree.nodes, target) {
+        Ok(Some(container)) => container,
+        Ok(None) => {
+            return Err(CallFailure::with_code(
+                format!("scroll_until container `{target}` is not visible in the snapshot"),
                 gpui_agent::error_code::TARGET_GONE,
                 Some(DeliveryStatus::NotDelivered),
-            )
-        })?;
-    let node = if container.visible {
-        matching_descendant(container, container, pattern)
-    } else {
-        None
+            ));
+        }
+        Err(message) => {
+            return Err(CallFailure::with_code(
+                message,
+                gpui_agent::error_code::BAD_REQUEST,
+                Some(DeliveryStatus::NotDelivered),
+            ));
+        }
     };
+    let node = matching_descendant(container, container, pattern);
     Ok(UntilScan {
         node,
         rev: response.rev.or(tree.rev),
@@ -570,8 +604,14 @@ fn snapshot_scan(
     })
 }
 
-/// Settle time between a scroll request and the snapshot that reads its effect.
+/// Settle time formerly used between a scroll request and its snapshot.
+#[deprecated(note = "scroll_until now polls for a visible subtree change")]
 pub const SCROLL_UNTIL_SETTLE_MS: u64 = 50;
+/// Longest quiet window spent waiting for one scroll's visible effect before
+/// deciding the scroll did not move the container.
+pub const SCROLL_UNTIL_EFFECT_TIMEOUT_MS: u64 = 250;
+/// Interval between effect polls after one scroll.
+pub const SCROLL_UNTIL_EFFECT_POLL_MS: u64 = 10;
 /// Overall client-side budget for one bounded scroll loop.
 pub const MAX_SCROLL_UNTIL_ELAPSED_MS: u64 = 60_000;
 
@@ -588,11 +628,58 @@ fn scroll_failure(mut failure: CallFailure, until: &str, scrolls_done: u64) -> C
     failure
 }
 
-#[expect(clippy::too_many_lines, reason = "one bounded scrolling state machine")]
+fn scroll_until_timeout(
+    until: &str,
+    scrolls_done: u64,
+    last_rev: Option<u64>,
+    budget_ms: u64,
+) -> CallFailure {
+    CallFailure::with_code(
+        format!(
+            "scroll_until `{until}` timed out after {budget_ms} ms and {scrolls_done} scroll steps; last snapshot revision {}",
+            last_rev.map_or_else(|| "none".into(), |rev| rev.to_string())
+        ),
+        gpui_agent::error_code::TIMEOUT,
+        Some(if scrolls_done == 0 {
+            DeliveryStatus::NotDelivered
+        } else {
+            DeliveryStatus::DeliveryUncertain
+        }),
+    )
+}
+
+fn check_scroll_until_budget(
+    started: Instant,
+    until: &str,
+    scrolls_done: u64,
+    last_rev: Option<u64>,
+    budget_ms: u64,
+) -> Result<(), CallFailure> {
+    if started.elapsed() >= Duration::from_millis(budget_ms) {
+        return Err(scroll_until_timeout(
+            until,
+            scrolls_done,
+            last_rev,
+            budget_ms,
+        ));
+    }
+    Ok(())
+}
+
 fn scroll_until_step(
     client: &mut AgentClient,
     step: &PlannedStep,
     until: &str,
+) -> Result<Response, CallFailure> {
+    scroll_until_step_with_budget(client, step, until, MAX_SCROLL_UNTIL_ELAPSED_MS)
+}
+
+#[expect(clippy::too_many_lines, reason = "one bounded scrolling state machine")]
+fn scroll_until_step_with_budget(
+    client: &mut AgentClient,
+    step: &PlannedStep,
+    until: &str,
+    budget_ms: u64,
 ) -> Result<Response, CallFailure> {
     let Op::Scroll {
         target,
@@ -634,9 +721,10 @@ fn scroll_until_step(
     let started = Instant::now();
     let first = snapshot_scan(client, container_target, &pattern)
         .map_err(|failure| scroll_failure(failure, until, 0))?;
+    check_scroll_until_budget(started, until, 0, first.rev, budget_ms)?;
     let success = |node: String, steps: u64, revision: Option<u64>| {
         let mut response = Response::ok("scroll_until");
-        response.delivery_status = Some(DeliveryStatus::DeliveredVerified);
+        response.delivery_status = (steps > 0).then_some(DeliveryStatus::DeliveredVerified);
         response.result = Some(serde_json::json!({
             "found": true,
             "node": node,
@@ -661,28 +749,28 @@ fn scroll_until_step(
     let mut still_steps = 0_u64;
     let mut scrolls_done = 0_u64;
     for step_index in 1..=max_steps {
-        if started.elapsed() >= Duration::from_millis(MAX_SCROLL_UNTIL_ELAPSED_MS) {
-            return Err(CallFailure::with_code(
-                format!(
-                    "scroll_until `{until}` timed out after {} ms and {scrolls_done} scroll steps; last snapshot revision {}",
-                    MAX_SCROLL_UNTIL_ELAPSED_MS,
-                    last_rev.map_or_else(|| "none".into(), |rev| rev.to_string())
-                ),
-                gpui_agent::error_code::TIMEOUT,
-                Some(if scrolls_done == 0 {
-                    DeliveryStatus::NotDelivered
-                } else {
-                    DeliveryStatus::DeliveryUncertain
-                }),
-            ));
-        }
+        check_scroll_until_budget(started, until, scrolls_done, last_rev, budget_ms)?;
         client
             .call(&scroll)
             .map_err(|failure| scroll_failure(failure, until, scrolls_done))?;
         scrolls_done = step_index;
-        std::thread::sleep(Duration::from_millis(SCROLL_UNTIL_SETTLE_MS));
-        let scan = snapshot_scan(client, container_target, &pattern)
-            .map_err(|failure| scroll_failure(failure, until, scrolls_done))?;
+        check_scroll_until_budget(started, until, scrolls_done, last_rev, budget_ms)?;
+
+        let effect_deadline =
+            Instant::now() + Duration::from_millis(SCROLL_UNTIL_EFFECT_TIMEOUT_MS);
+        let scan = loop {
+            let scan = snapshot_scan(client, container_target, &pattern)
+                .map_err(|failure| scroll_failure(failure, until, scrolls_done))?;
+            check_scroll_until_budget(started, until, scrolls_done, last_rev, budget_ms)?;
+            let effect_arrived = scan.signature != last_signature || scan.node.is_some();
+            if effect_arrived || Instant::now() >= effect_deadline {
+                break scan;
+            }
+            check_scroll_until_budget(started, until, scrolls_done, last_rev, budget_ms)?;
+            let remaining = effect_deadline.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(Duration::from_millis(SCROLL_UNTIL_EFFECT_POLL_MS)));
+            check_scroll_until_budget(started, until, scrolls_done, last_rev, budget_ms)?;
+        };
         last_rev = scan.rev;
         if let Some(node) = scan.node {
             return Ok(success(node, step_index, last_rev));
@@ -714,30 +802,33 @@ fn scroll_until_step(
     ))
 }
 
-#[expect(
-    clippy::items_after_statements,
-    reason = "the JSON walk is local to substitution"
-)]
-fn substitute_step_nodes(op: &Op, nodes: &BTreeMap<String, String>) -> Result<Op, CallFailure> {
-    if nodes.is_empty() {
-        return Ok(op.clone());
-    }
-    fn walk(value: &mut serde_json::Value, nodes: &BTreeMap<String, String>) {
+fn substitute_step_nodes(
+    op: &Op,
+    nodes: &BTreeMap<String, String>,
+    allowed: &BTreeSet<String>,
+) -> Result<Op, CallFailure> {
+    fn walk(
+        value: &mut serde_json::Value,
+        nodes: &BTreeMap<String, String>,
+        allowed: &BTreeSet<String>,
+    ) {
         match value {
             serde_json::Value::String(text) => {
-                for (step, node) in nodes {
-                    *text = text.replace(&format!("${step}.node"), node);
-                    *text = text.replace(&format!("${{{step}}}.node"), node);
-                }
+                *text = substitute_step_node_refs_in_text(
+                    text,
+                    nodes,
+                    allowed,
+                    StepNodeReplacement::Plain,
+                );
             }
             serde_json::Value::Array(items) => {
                 for item in items {
-                    walk(item, nodes);
+                    walk(item, nodes, allowed);
                 }
             }
             serde_json::Value::Object(map) => {
                 for item in map.values_mut() {
-                    walk(item, nodes);
+                    walk(item, nodes, allowed);
                 }
             }
             _ => {}
@@ -746,7 +837,7 @@ fn substitute_step_nodes(op: &Op, nodes: &BTreeMap<String, String>) -> Result<Op
     let mut value = serde_json::to_value(op).map_err(|error| {
         CallFailure::from_message(format!("step op does not serialize: {error}"))
     })?;
-    walk(&mut value, nodes);
+    walk(&mut value, nodes, allowed);
     serde_json::from_value(value).map_err(|error| {
         CallFailure::from_message(format!("step result reference broke the op: {error}"))
     })
@@ -766,12 +857,83 @@ fn regex_escape_literal(input: &str) -> String {
     out
 }
 
-fn substitute_step_nodes_in_until(input: &str, nodes: &BTreeMap<String, String>) -> String {
-    let mut out = input.to_string();
-    for (step, node) in nodes {
-        let escaped = regex_escape_literal(node);
-        out = out.replace(&format!("${step}.node"), &escaped);
-        out = out.replace(&format!("${{{step}}}.node"), &escaped);
+fn substitute_step_nodes_in_until(
+    input: &str,
+    nodes: &BTreeMap<String, String>,
+    allowed: &BTreeSet<String>,
+) -> String {
+    substitute_step_node_refs_in_text(input, nodes, allowed, StepNodeReplacement::RegexEscaped)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepNodeReplacement {
+    Plain,
+    RegexEscaped,
+}
+
+fn substitute_step_node_refs_in_text(
+    input: &str,
+    nodes: &BTreeMap<String, String>,
+    allowed: &BTreeSet<String>,
+    replacement: StepNodeReplacement,
+) -> String {
+    if !input.as_bytes().contains(&b'$') {
+        return input.to_string();
+    }
+    let replacements: Vec<_> = nodes
+        .iter()
+        .filter(|(step, _)| allowed.contains(*step))
+        .map(|(step, node)| {
+            (
+                format!("${step}.node"),
+                format!("${{{step}}}.node"),
+                match replacement {
+                    StepNodeReplacement::Plain => node.clone(),
+                    StepNodeReplacement::RegexEscaped => regex_escape_literal(node),
+                },
+            )
+        })
+        .collect();
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if input[i..].starts_with(STEP_NODE_REF_MARKER) {
+            let reference = i + STEP_NODE_REF_MARKER.len_utf8();
+            let mut substituted = false;
+            for (plain, braced, replacement) in &replacements {
+                for form in [plain, braced] {
+                    let end = reference + form.len();
+                    if input[reference..].starts_with(form.as_str())
+                        && !bytes
+                            .get(end)
+                            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                    {
+                        out.push_str(replacement);
+                        i = end;
+                        substituted = true;
+                        break;
+                    }
+                }
+                if substituted {
+                    break;
+                }
+            }
+            if substituted {
+                continue;
+            }
+            // The marker is provenance, not data. Drop it and copy the
+            // literal dollar without letting this scan treat it as a reference.
+            out.push('$');
+            i = reference + 1;
+            continue;
+        }
+        let ch = input[i..]
+            .chars()
+            .next()
+            .expect("byte index is a char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -1202,7 +1364,122 @@ mod tests {
             effects: vec![Effect::Read],
             schema: Some("hello".into()),
             idempotent: true,
+            node_refs: BTreeSet::new(),
         }
+    }
+
+    struct BudgetHost {
+        scrolls: std::sync::atomic::AtomicUsize,
+        snapshots: std::sync::atomic::AtomicUsize,
+        scroll_sleep_ms: u64,
+    }
+
+    impl gpui_agent::host::AgentHost for BudgetHost {
+        fn hello(&self) -> gpui_agent::protocol::HelloInfo {
+            gpui_agent::protocol::HelloInfo {
+                protocol: gpui_agent::protocol::PROTOCOL_VERSION,
+                app: "budget".into(),
+                platform: gpui_agent::protocol::PlatformKind::Headless,
+                os: gpui_agent::protocol::host_os(),
+                ready: true,
+                deliveries: vec![DeliveryMode::Semantic],
+                auth: gpui_agent::protocol::HelloAuth::None,
+                bundle_id: None,
+                executable: None,
+                features: vec!["scroll".into()],
+                framework: None,
+                device: None,
+            }
+        }
+
+        fn snapshot(&self) -> gpui_agent::UiTree {
+            self.snapshots
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            gpui_agent::UiTree {
+                app: "budget".into(),
+                platform: gpui_agent::protocol::PlatformKind::Headless,
+                ready: true,
+                nodes: vec![gpui_agent::UiNode::new("list", "scroll", "List")],
+                rev: Some(0),
+            }
+        }
+
+        fn dispatch(&mut self, op: &Op) -> Result<gpui_agent::dispatch::DispatchResult, String> {
+            if let Op::Scroll { .. } = op {
+                self.scrolls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(self.scroll_sleep_ms));
+            }
+            Ok(gpui_agent::dispatch::DispatchResult::empty())
+        }
+    }
+
+    fn budget_step() -> PlannedStep {
+        let mut step = write_step("find");
+        step.op = Op::Scroll {
+            target: Some("list".into()),
+            x: None,
+            y: None,
+            dx: 0.0,
+            dy: 1.0,
+        };
+        step.until = Some("row-target".into());
+        step.max_steps = Some(2);
+        step
+    }
+
+    #[test]
+    fn scroll_until_budget_is_checked_after_scroll_and_effect_waits() {
+        let host = gpui_agent::testing::TestHost::spawn(
+            BudgetHost {
+                scrolls: std::sync::atomic::AtomicUsize::new(0),
+                snapshots: std::sync::atomic::AtomicUsize::new(0),
+                scroll_sleep_ms: 30,
+            },
+            None,
+        )
+        .unwrap();
+        let mut client = host.client();
+        let error = scroll_until_step_with_budget(&mut client, &budget_step(), "row-target", 20)
+            .unwrap_err();
+        assert_eq!(error.error_code, gpui_agent::error_code::TIMEOUT);
+        let state_handle = host.host();
+        let state = state_handle.lock().unwrap();
+        assert_eq!(state.scrolls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            state.snapshots.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the post-scroll check runs before another snapshot"
+        );
+
+        drop(state);
+        let host = gpui_agent::testing::TestHost::spawn(
+            BudgetHost {
+                scrolls: std::sync::atomic::AtomicUsize::new(0),
+                snapshots: std::sync::atomic::AtomicUsize::new(0),
+                scroll_sleep_ms: 0,
+            },
+            None,
+        )
+        .unwrap();
+        let mut client = host.client();
+        let started = Instant::now();
+        let error = scroll_until_step_with_budget(&mut client, &budget_step(), "row-target", 25)
+            .unwrap_err();
+        assert_eq!(error.error_code, gpui_agent::error_code::TIMEOUT);
+        assert!(
+            started.elapsed() < Duration::from_millis(SCROLL_UNTIL_EFFECT_TIMEOUT_MS),
+            "effect polling must stop at the overall budget: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            host.host()
+                .lock()
+                .unwrap()
+                .scrolls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
     }
 
     #[test]
@@ -1241,6 +1518,7 @@ mod tests {
             effects: vec![Effect::Write],
             schema: Some("click".into()),
             idempotent: false,
+            node_refs: BTreeSet::new(),
         }
     }
 
@@ -1398,6 +1676,68 @@ mod tests {
     }
 
     #[test]
+    fn step_node_substitution_is_filtered_exact_and_escape_safe() {
+        let nodes = BTreeMap::from([("find".to_string(), "row-42".to_string())]);
+        let empty = BTreeSet::new();
+        let op = Op::click("$find.node");
+        let substituted = substitute_step_nodes(&op, &nodes, &empty).unwrap();
+        let Op::Click { target, .. } = substituted else {
+            panic!("click");
+        };
+        assert_eq!(
+            target, "$find.node",
+            "escaped or injected text stays literal"
+        );
+
+        let allowed = BTreeSet::from(["find".to_string()]);
+        let op = Op::click(format!("{STEP_NODE_REF_MARKER}${{find}}.node"));
+        let substituted = substitute_step_nodes(&op, &nodes, &allowed).unwrap();
+        let Op::Click { target, .. } = substituted else {
+            panic!("click");
+        };
+        assert_eq!(target, "row-42");
+
+        let op = Op::click("$find.node2");
+        let substituted = substitute_step_nodes(&op, &nodes, &allowed).unwrap();
+        let Op::Click { target, .. } = substituted else {
+            panic!("click");
+        };
+        assert_eq!(
+            target, "$find.node2",
+            "an identifier suffix is not a reference"
+        );
+        assert_eq!(
+            substitute_step_nodes_in_until(
+                &format!("{STEP_NODE_REF_MARKER}$find.node"),
+                &nodes,
+                &allowed
+            ),
+            "row-42"
+        );
+    }
+
+    #[test]
+    fn escaped_node_text_stays_literal_when_a_real_reference_is_bound() {
+        let recipe = crate::Recipe::from_json(
+            r#"{"name":"x","steps":[
+              {"id":"find","op":"scroll_until","target":"list","until":"row","dy":1},
+              {"id":"write","op":"type","target":"$find.node","text":"$$find.node"}
+            ]}"#,
+        )
+        .unwrap();
+        let plan = crate::compile_plan(&recipe, &BTreeMap::new(), &crate::todo_registry()).unwrap();
+        let step = plan.steps.iter().find(|step| step.id == "write").unwrap();
+        let nodes = BTreeMap::from([("find".to_string(), "row-42".to_string())]);
+        let allowed = BTreeSet::from(["find".to_string()]);
+        let substituted = substitute_step_nodes(&step.op, &nodes, &allowed).unwrap();
+        let Op::Type { target, text, .. } = substituted else {
+            panic!("type")
+        };
+        assert_eq!(target, "row-42");
+        assert_eq!(text, "$find.node");
+    }
+
+    #[test]
     fn pipeline_only_wide_read_waves_without_screenshots() {
         let a = read_step("a");
         let b = read_step("b");
@@ -1413,6 +1753,7 @@ mod tests {
             effects: Vec::new(),
             schema: None,
             idempotent: false,
+            node_refs: BTreeSet::new(),
         };
         let capture = ScreenshotCapture {
             dir: PathBuf::from("/tmp"),

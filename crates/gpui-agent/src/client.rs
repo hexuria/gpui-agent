@@ -705,9 +705,16 @@ impl AgentClient {
 
     fn roundtrip_gated_retry(&mut self, op: &Op) -> Result<Response, SendError> {
         let timeout = self.timeout_for(op);
-        let deadline = std::time::Instant::now() + timeout;
+        let started = std::time::Instant::now();
+        let deadline = started + timeout;
+        let connect_deadline = started + self.timeout;
         let mut last_err = String::new();
+        let mut connect_budget_elapsed = false;
         while std::time::Instant::now() < deadline {
+            if self.session.is_none() && connect_deadline <= std::time::Instant::now() {
+                connect_budget_elapsed = true;
+                break;
+            }
             self.drop_idle_session();
             let peer_closed = self
                 .session
@@ -732,12 +739,21 @@ impl AgentClient {
             self.next_id += 1;
             let mut id_buf = [0u8; 20];
             let id = fmt_u64(id_num, &mut id_buf);
-            match self.roundtrip_wire(id, &request, deadline) {
+            match self.roundtrip_wire_with_connect_deadline(
+                id,
+                &request,
+                deadline,
+                connect_deadline,
+            ) {
                 Ok(response) => return Ok(response),
                 Err(WireError::Retryable(err)) => {
                     last_err = err;
                     self.drop_session();
-                    sleep_before_retry(deadline);
+                    if connect_deadline <= std::time::Instant::now() {
+                        connect_budget_elapsed = true;
+                        break;
+                    }
+                    sleep_before_retry(connect_deadline.min(deadline));
                 }
                 Err(WireError::Fatal(err)) => return Err(SendError::sent(err)),
                 Err(WireError::NoReply(err)) => {
@@ -748,7 +764,16 @@ impl AgentClient {
                 }
             }
         }
-        Err(SendError::unsent(no_answer(self.addr, timeout, &last_err)))
+        let retry_timeout = if connect_budget_elapsed {
+            self.timeout
+        } else {
+            timeout
+        };
+        Err(SendError::unsent(no_answer(
+            self.addr,
+            retry_timeout,
+            &last_err,
+        )))
     }
 
     fn roundtrip_wire(
@@ -757,12 +782,28 @@ impl AgentClient {
         op: &Op,
         deadline: Instant,
     ) -> Result<Response, WireError> {
+        self.roundtrip_wire_with_connect_deadline(id, op, deadline, deadline)
+    }
+
+    fn roundtrip_wire_with_connect_deadline(
+        &mut self,
+        id: &str,
+        op: &Op,
+        deadline: Instant,
+        connect_deadline: Instant,
+    ) -> Result<Response, WireError> {
         let timeout = deadline.saturating_duration_since(Instant::now());
         if timeout.is_zero() {
             return Err(WireError::Unsent("operation deadline elapsed".into()));
         }
         if self.session.is_none() {
-            match LiveSession::open_until(self.addr, deadline, self.token.as_deref()) {
+            let open_deadline = deadline.min(connect_deadline);
+            if open_deadline <= Instant::now() {
+                return Err(WireError::Retryable(
+                    "connection deadline elapsed before request".into(),
+                ));
+            }
+            match LiveSession::open_until(self.addr, open_deadline, self.token.as_deref()) {
                 Ok(session) => self.session = Some(session),
                 Err(error) if Instant::now() >= deadline => {
                     return Err(WireError::Unsent(error));

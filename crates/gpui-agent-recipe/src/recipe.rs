@@ -150,9 +150,20 @@ impl Serialize for RecipeStep {
         if let Some(max_steps) = self.max_steps {
             object.insert("max_steps".into(), Value::from(max_steps));
         }
+        for (path, placeholder) in &self.numeric_params {
+            if let Some((outer, inner)) = path.split_once('.') {
+                if let Some(nested) = object.get_mut(outer).and_then(Value::as_object_mut) {
+                    nested.insert(inner.into(), Value::String(placeholder.clone()));
+                }
+            } else {
+                object.insert(path.clone(), Value::String(placeholder.clone()));
+            }
+        }
         value.serialize(serializer)
     }
 }
+
+pub(crate) const STEP_NODE_REF_MARKER: char = '\u{e000}';
 
 fn exact_placeholder(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
@@ -279,6 +290,7 @@ fn bind_numeric_params(
                 .map_err(|m| err(RecipeErrorCode::InvalidParamValue, m).at_step(&step.id))?;
         }
     }
+    step.numeric_params.clear();
     Ok(())
 }
 
@@ -728,6 +740,10 @@ fn step_node_refs_in_text(input: &str, step_ids: &BTreeSet<String>) -> BTreeSet<
     let mut out = BTreeSet::new();
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'$') {
+            i += 2;
+            continue;
+        }
         if bytes[i] == b'$'
             && let Some((name, next)) = parse_placeholder_bytes(bytes, i)
             && bytes[next..].starts_with(b".node")
@@ -857,6 +873,15 @@ pub fn apply_params(
             }
         }
     }
+    if let Some((name, _)) = bound
+        .iter()
+        .find(|(_, value)| value.contains(STEP_NODE_REF_MARKER))
+    {
+        return Err(err(
+            RecipeErrorCode::InvalidParamValue,
+            format!("--set {name}=… contains a reserved step-reference marker"),
+        ));
+    }
     let mut out = recipe.clone();
     for step in &mut out.steps {
         if let Op::Invoke { args, .. } = &mut step.op {
@@ -944,6 +969,29 @@ pub fn lint_recipe(recipe: &Recipe, registry: &Registry) -> Vec<RecipeError> {
         .collect();
 
     for step in &recipe.steps {
+        let op_has_marker = serde_json::to_value(&step.op).is_ok_and(|value| {
+            let mut strings = Vec::new();
+            value_strings(&value, &mut strings);
+            strings
+                .iter()
+                .any(|text| text.contains(STEP_NODE_REF_MARKER))
+        });
+        let until_has_marker = step
+            .until
+            .as_deref()
+            .is_some_and(|text| text.contains(STEP_NODE_REF_MARKER));
+        if op_has_marker || until_has_marker {
+            errors.push(
+                err(
+                    Code::InvalidStep,
+                    format!(
+                        "step `{}` contains a reserved step-reference marker",
+                        step.id
+                    ),
+                )
+                .at_step(&step.id),
+            );
+        }
         if let Some(delay) = step.key_delay_ms
             && !(1..=MAX_KEY_DELAY_MS).contains(&delay)
         {
@@ -1099,7 +1147,15 @@ pub fn lint_recipe(recipe: &Recipe, registry: &Registry) -> Vec<RecipeError> {
         };
         for referenced in &node_refs {
             if params.contains(referenced.as_str()) && !all_ids.contains(referenced) {
-                continue;
+                errors.push(
+                    err(
+                        Code::InvalidStep,
+                        format!(
+                            "step `{referenced}` cannot be both a param and the name in `$...node`"
+                        ),
+                    )
+                    .at_step(&step.id),
+                );
             }
             if params.contains(referenced.as_str()) && all_ids.contains(referenced) {
                 errors.push(
@@ -1178,6 +1234,9 @@ pub fn lint_recipe(recipe: &Recipe, registry: &Registry) -> Vec<RecipeError> {
             }
             let mut left = BTreeSet::new();
             collect_placeholders_in_op(&kept, &mut left);
+            for placeholder in step.numeric_params.values() {
+                collect_placeholders(placeholder, &mut left);
+            }
             for name in left.iter().filter(|name| omittable.contains(name.as_str())) {
                 errors.push(
                     err(
@@ -1766,6 +1825,7 @@ fn substitute_string_in_place_escaping_values(
             if bytes[next..].starts_with(b".node")
                 && !node_suffix_continues_ident(bytes, next + ".node".len())
             {
+                out.push(STEP_NODE_REF_MARKER);
                 out.push('$');
                 out.push_str(name);
                 out.push_str(".node");
@@ -1822,6 +1882,7 @@ fn substitute_string(input: &str, set: &BTreeMap<String, String>) -> Result<Stri
             {
                 // Step results are bound by the runner, after that step has
                 // run; they are not recipe params.
+                out.push(STEP_NODE_REF_MARKER);
                 out.push('$');
                 out.push_str(name);
                 out.push_str(".node");
@@ -2115,9 +2176,16 @@ fn parse_scroll_wants(
     let mut horizontal_seen = false;
     let mut vertical_seen = false;
     let mut max_steps = None;
+    let mut positional_only = false;
     let mut i = 0;
     while i < tokens.len() {
+        if positional_only {
+            positional.push(tokens[i].clone());
+            i += 1;
+            continue;
+        }
         match tokens[i].as_str() {
+            "--" => positional_only = true,
             "--dx" | "--dy" => {
                 let flag = tokens[i].as_str();
                 i += 1;
@@ -2533,14 +2601,21 @@ fn apply_assert_kv(spec: &mut AssertSpec, key: &str, raw: &str) -> Result<(), St
         "exists" => spec.exists = Some(parse_bool(raw)?),
         "visible" => spec.visible = Some(parse_bool(raw)?),
         "in_viewport" | "in-viewport" => spec.in_viewport = Some(parse_bool(raw)?),
-        "state" => spec.state = Some(raw.into()),
+        "state" => {
+            if spec.state.is_some() {
+                return Err("duplicate assert field `state`".into());
+            }
+            spec.state = Some(raw.into());
+        }
         "states" => {
-            spec.states = raw
-                .split(',')
-                .map(str::trim)
-                .filter(|state| !state.is_empty())
-                .map(str::to_string)
-                .collect();
+            if !spec.states.is_empty() {
+                return Err("duplicate assert field `states`".into());
+            }
+            let states: Vec<String> = raw.split(',').map(str::trim).map(str::to_string).collect();
+            if states.iter().any(String::is_empty) {
+                return Err("assert field `states` has an empty entry".into());
+            }
+            spec.states = states;
         }
         "target" | "id" => spec.target = raw.into(),
         other => return Err(format!("unknown assert field `{other}`")),
@@ -3302,6 +3377,48 @@ assert todo-item-1 name=$title checked=false
     }
 
     #[test]
+    fn wants_scroll_until_double_dash_allows_leading_dash_pattern() {
+        let recipe = parse_wants("scroll_until list --dy 1 -- -row", "s").unwrap();
+        assert_eq!(recipe.steps[0].until.as_deref(), Some("-row"));
+        match &recipe.steps[0].op {
+            Op::Scroll { target, dy, .. } => {
+                assert_eq!(target.as_deref(), Some("list"));
+                assert_eq!(*dy, 1.0);
+            }
+            other => panic!("{other:?}"),
+        }
+        let err = parse_wants("scroll_until list -row --dy 1", "s")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bad scroll_until token"), "{err}");
+    }
+
+    #[test]
+    fn wants_assert_states_reject_duplicates_and_empty_entries() {
+        let recipe = parse_wants("assert item state=enabled states=focused,visible", "s").unwrap();
+        match &recipe.steps[0].op {
+            Op::Assert { spec } => {
+                assert_eq!(spec.state.as_deref(), Some("enabled"));
+                assert_eq!(spec.states, ["focused", "visible"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        for line in [
+            "assert item state=enabled state=focused",
+            "assert item states=enabled states=focused",
+            "assert item states=",
+            "assert item states=enabled,,focused",
+            "assert item states=,focused",
+        ] {
+            let err = parse_wants(line, "s").unwrap_err().to_string();
+            assert!(
+                err.contains("duplicate assert field") || err.contains("empty entry"),
+                "{line}: {err}"
+            );
+        }
+    }
+
+    #[test]
     fn wants_wait_until_visible_and_in_viewport() {
         let recipe = parse_wants(
             "wait_until --timeout-ms 1000 --id todo-nav --visible false\nassert todo-nav visible=false in_viewport=false",
@@ -3715,6 +3832,39 @@ assert todo-item-1 name=$title checked=false
         ] {
             assert_eq!(bind(&recipe, &pairs).unwrap_err().code, code, "{pairs:?}");
         }
+    }
+
+    #[test]
+    fn numeric_placeholders_survive_recipe_step_serialization() {
+        let recipe = |step: Value| {
+            Recipe::from_value(&serde_json::json!({"name": "t", "steps": [step]}))
+                .unwrap()
+                .steps
+                .remove(0)
+        };
+        let step = recipe(serde_json::json!({
+            "id": "press", "op": "press", "target": "button",
+            "dx": "$dx", "dy": "$dy", "within": {"x": "$wx", "y": "$wy"},
+        }));
+        let value = serde_json::to_value(&step).unwrap();
+        assert_eq!(value["dx"], "$dx");
+        assert_eq!(value["dy"], "$dy");
+        assert_eq!(value["within"]["x"], "$wx");
+        assert_eq!(value["within"]["y"], "$wy");
+
+        let typed = recipe(serde_json::json!({
+            "id": "type", "op": "type", "target": "field", "text": "x",
+            "duration_ms": "$duration", "key_delay_ms": "$delay",
+        }));
+        let value = serde_json::to_value(&typed).unwrap();
+        assert_eq!(value["duration_ms"], "$duration");
+        assert_eq!(value["key_delay_ms"], "$delay");
+
+        let until = recipe(serde_json::json!({
+            "id": "scan", "op": "scroll_until", "target": "list", "until": "row",
+            "max_steps": "$steps",
+        }));
+        assert_eq!(serde_json::to_value(&until).unwrap()["max_steps"], "$steps");
     }
 
     #[test]
