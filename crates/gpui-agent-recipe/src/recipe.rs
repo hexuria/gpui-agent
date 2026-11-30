@@ -2124,9 +2124,16 @@ fn parse_scroll_wants(
     let mut horizontal_seen = false;
     let mut vertical_seen = false;
     let mut max_steps = None;
+    let mut positional_only = false;
     let mut i = 0;
     while i < tokens.len() {
+        if positional_only {
+            positional.push(tokens[i].clone());
+            i += 1;
+            continue;
+        }
         match tokens[i].as_str() {
+            "--" => positional_only = true,
             "--dx" | "--dy" => {
                 let flag = tokens[i].as_str();
                 i += 1;
@@ -3315,6 +3322,23 @@ assert todo-item-1 name=$title checked=false
             .unwrap_err()
             .to_string();
         assert!(err.contains("unknown assert field"), "{err}");
+    }
+
+    #[test]
+    fn wants_scroll_until_double_dash_allows_leading_dash_pattern() {
+        let recipe = parse_wants("scroll_until list --dy 1 -- -row", "s").unwrap();
+        assert_eq!(recipe.steps[0].until.as_deref(), Some("-row"));
+        match &recipe.steps[0].op {
+            Op::Scroll { target, dy, .. } => {
+                assert_eq!(target.as_deref(), Some("list"));
+                assert_eq!(*dy, 1.0);
+            }
+            other => panic!("{other:?}"),
+        }
+        let err = parse_wants("scroll_until list -row --dy 1", "s")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bad scroll_until token"), "{err}");
     }
 
     #[test]

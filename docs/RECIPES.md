@@ -301,7 +301,10 @@ and repeats for at most 60 seconds overall. The host never receives a
 `scroll_until` op, so this runs against any host that already lists ordinary
 `scroll`. `max_steps` is 1 to 50 (default 10; larger values are refused at
 parse). `dx` and `dy` mean the same as in `scroll`; both zero is refused, and a
-repeated `.wants` `--dx`, `--dy` or `--max-steps` flag is refused. If the
+repeated `.wants` `--dx`, `--dy` or `--max-steps` flag is refused. In `.wants`,
+put flags before a conventional `--` terminator when the container, target, or
+`until` pattern itself starts with a dash: `scroll_until list --dy 1 -- -row`.
+If the
 container's bounds and subtree do not change for two consecutive scrolls, the
 step stops early with `not_found, container did not move`. These failures use error code `scroll_until_not_found`. At the cap it fails
 with how many scroll steps ran and the last snapshot's revision. A failure after
