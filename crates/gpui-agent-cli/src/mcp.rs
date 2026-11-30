@@ -330,7 +330,7 @@ pub(crate) fn tools() -> Vec<Value> {
         ),
         tool(
             "recipe_validate",
-            "Lint a JSON recipe of protocol ops (`.wants` text also accepted). Does not contact the host.",
+            "Lint a JSON recipe of protocol ops (`.wants` text also accepted). Validates against the connected host's live invoke table plus any schema files; a host without a table leaves the files as the only source.",
             json!({
                 "type": "object",
                 "properties": {
@@ -912,10 +912,10 @@ fn call_tool(
                 .map_err(|err| format!("{name}: {err}"))?;
             client.act(&op, read_back).map_err(fail)?
         }
-        "recipe_validate" => return recipe_validate(&args, schema_paths),
-        "recipe_plan" => return recipe_plan(&args, schema_paths),
+        "recipe_validate" => return recipe_validate(Some(client), &args, schema_paths),
+        "recipe_plan" => return recipe_plan(Some(client), &args, schema_paths),
         "recipe_run" => return recipe_run_tool(client, &args, schema_paths),
-        "recipe_resolve" => return recipe_resolve_tool(&args, schema_paths),
+        "recipe_resolve" => return recipe_resolve_tool(Some(client), &args, schema_paths),
         #[cfg(feature = "instinct")]
         "locate" => return instinct::locate_tool(client, &args, schema_paths),
         #[cfg(feature = "instinct")]
@@ -995,20 +995,35 @@ fn recipe_schema_paths(cli: &[PathBuf], args: &Value) -> Vec<PathBuf> {
     paths
 }
 
+/// The file-backed registry, plus the host's live invoke table when a
+/// client is handed in. The MCP process is host-connected by definition,
+/// so every recipe tool validates against what the app actually answers;
+/// a host without a table merges nothing and the files rule, exactly as
+/// offline. `None` keeps the pure file behavior for tests.
 fn recipe_registry(
     schema_paths: &[PathBuf],
     args: &Value,
+    client: Option<&mut AgentClient>,
 ) -> Result<gpui_agent_recipe::Registry, String> {
-    registry_from_schema_paths(&recipe_schema_paths(schema_paths, args)).map_err(recipe_fail)
+    let mut registry = registry_from_schema_paths(&recipe_schema_paths(schema_paths, args))
+        .map_err(recipe_fail)?;
+    if let Some(client) = client {
+        gpui_agent_recipe::merge_live_invokes(&mut registry, client).map_err(recipe_fail)?;
+    }
+    Ok(registry)
 }
 
 fn recipe_source(args: &Value) -> Result<gpui_agent_recipe::Recipe, String> {
     parse_recipe_source(&recipe_text(args)?, "inline", false).map_err(recipe_fail)
 }
 
-fn recipe_validate(args: &Value, schema_paths: &[PathBuf]) -> Result<Value, String> {
+fn recipe_validate(
+    client: Option<&mut AgentClient>,
+    args: &Value,
+    schema_paths: &[PathBuf],
+) -> Result<Value, String> {
     let recipe = recipe_source(args)?;
-    validate_recipe(&recipe, &recipe_registry(schema_paths, args)?).map_err(recipe_fail)?;
+    validate_recipe(&recipe, &recipe_registry(schema_paths, args, client)?).map_err(recipe_fail)?;
     Ok(json!({
         "ok": true,
         "name": recipe.name,
@@ -1019,12 +1034,16 @@ fn recipe_validate(args: &Value, schema_paths: &[PathBuf]) -> Result<Value, Stri
     }))
 }
 
-fn recipe_plan(args: &Value, schema_paths: &[PathBuf]) -> Result<Value, String> {
+fn recipe_plan(
+    client: Option<&mut AgentClient>,
+    args: &Value,
+    schema_paths: &[PathBuf],
+) -> Result<Value, String> {
     let recipe = recipe_source(args)?;
     let plan = compile_plan(
         &recipe,
         &recipe_set(args)?,
-        &recipe_registry(schema_paths, args)?,
+        &recipe_registry(schema_paths, args, client)?,
     )
     .map_err(recipe_fail)?;
     serde_json::to_value(plan).map_err(|err| err.to_string())
@@ -1036,13 +1055,7 @@ fn recipe_run_tool(
     schema_paths: &[PathBuf],
 ) -> Result<Value, String> {
     let recipe = recipe_source(args)?;
-    let plan = compile_plan(
-        &recipe,
-        &recipe_set(args)?,
-        &recipe_registry(schema_paths, args)?,
-    )
-    .map_err(recipe_fail)?;
-    let yes = args.get("yes").and_then(Value::as_bool).unwrap_or(false);
+    // Local rejections first, before the registry merge contacts the host.
     let flagged = args
         .get("screenshot_flagged")
         .and_then(Value::as_bool)
@@ -1051,6 +1064,13 @@ fn recipe_run_tool(
     if flagged && dir.is_none() {
         return Err("screenshot_flagged requires screenshot_dir".into());
     }
+    let yes = args.get("yes").and_then(Value::as_bool).unwrap_or(false);
+    let plan = compile_plan(
+        &recipe,
+        &recipe_set(args)?,
+        &recipe_registry(schema_paths, args, Some(client))?,
+    )
+    .map_err(recipe_fail)?;
     let capture = dir.map(|dir| ScreenshotCapture::new(dir).with_flagged_only(flagged));
     let options = RunOptions::new().with_yes(yes).with_screenshots(capture);
     match run_plan(client, &plan, &options) {
@@ -1116,13 +1136,17 @@ fn unique_recipe_keys(params: &Value, line: &[u8]) -> Result<(), String> {
     gpui_agent_recipe::reject_duplicate_keys(text).map_err(recipe_fail)
 }
 
-fn recipe_resolve_tool(args: &Value, schema_paths: &[PathBuf]) -> Result<Value, String> {
+fn recipe_resolve_tool(
+    client: Option<&mut AgentClient>,
+    args: &Value,
+    schema_paths: &[PathBuf],
+) -> Result<Value, String> {
     let intent = args
         .get("intent")
         .and_then(Value::as_str)
         .ok_or("missing string `intent`")?;
-    let result =
-        resolve_intent(intent, &recipe_registry(schema_paths, args)?).map_err(recipe_fail)?;
+    let result = resolve_intent(intent, &recipe_registry(schema_paths, args, client)?)
+        .map_err(recipe_fail)?;
     serde_json::to_value(result).map_err(|err| err.to_string())
 }
 
@@ -1614,6 +1638,19 @@ mod tests {
                 );
             }
         }
+        // The MCP process is host-connected, so validation reads the live
+        // invoke table: the description must not claim otherwise.
+        let validate = tools()
+            .into_iter()
+            .find(|t| t["name"] == "recipe_validate")
+            .expect("recipe_validate tool");
+        let desc = validate["description"].as_str().unwrap_or("");
+        assert!(
+            !desc
+                .to_ascii_lowercase()
+                .contains("does not contact the host"),
+            "recipe_validate contacts the host for the live table: {desc}"
+        );
     }
 
     #[test]
@@ -1667,6 +1704,7 @@ mod tests {
     #[test]
     fn recipe_validate_unknown_invoke_fails_closed() {
         let err = recipe_validate(
+            None,
             &json!({
                 "recipe": {
                     "name": "bad",
@@ -1687,25 +1725,25 @@ mod tests {
                 "steps": [{"id": "x", "op": "invoke", "name": "todo.add", "args": {"title": "Milk"}}]
             }
         });
-        let err = recipe_validate(&recipe, &[]).unwrap_err();
+        let err = recipe_validate(None, &recipe, &[]).unwrap_err();
         assert!(err.contains("unknown invoke"), "{err}");
         let path =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/schemas/todo.json");
-        let ok = recipe_validate(&recipe, &[path]).expect("todo.json should allow todo.add");
+        let ok = recipe_validate(None, &recipe, &[path]).expect("todo.json should allow todo.add");
         assert_eq!(ok["ok"], json!(true));
     }
 
     #[test]
     fn recipe_validate_empty_and_bad_json_fail_closed() {
-        let err = recipe_validate(&json!({ "recipe": "" }), &[]).unwrap_err();
+        let err = recipe_validate(None, &json!({ "recipe": "" }), &[]).unwrap_err();
         assert!(err.contains("no steps"), "{err}");
-        let err = recipe_validate(&json!({ "recipe": "{" }), &[]).unwrap_err();
+        let err = recipe_validate(None, &json!({ "recipe": "{" }), &[]).unwrap_err();
         assert!(err.contains("recipe json"), "{err}");
     }
 
     #[test]
     fn recipe_resolve_shell_like_fails_closed() {
-        let err = recipe_resolve_tool(&json!({ "intent": "rm -rf /" }), &[]).unwrap_err();
+        let err = recipe_resolve_tool(None, &json!({ "intent": "rm -rf /" }), &[]).unwrap_err();
         assert!(err.contains("fail closed"), "{err}");
     }
 
@@ -1726,7 +1764,17 @@ mod tests {
 
     #[test]
     fn recipe_run_shutdown_requires_yes() {
-        let mut client = AgentClient::connect("127.0.0.1:1".parse().unwrap());
+        use std::sync::{Arc, Mutex};
+
+        use gpui_agent::protocol::PlatformKind;
+        use gpui_agent::server::spawn_host;
+        use todo_core::TodoStore;
+
+        // A live host: the invoke-table merge contacts it before the plan
+        // compiles, and `yes` is still refused before any step runs.
+        let store = Arc::new(Mutex::new(TodoStore::new(PlatformKind::Headless)));
+        let (addr, shutdown) = spawn_host("127.0.0.1:0".parse().unwrap(), None, store).unwrap();
+        let mut client = AgentClient::connect(addr).with_timeout(Duration::from_secs(3));
         let err = recipe_run_tool(
             &mut client,
             &json!({
@@ -1737,6 +1785,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("yes"), "{err}");
+        shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[test]

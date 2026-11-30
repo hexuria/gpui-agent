@@ -1611,6 +1611,31 @@ impl AgentClient {
         crate::keybinding::KeybindingInfo::catalog_from(resp.result.as_ref())
     }
 
+    /// The host's declared invoke table (`invokes` op), parsed into specs.
+    ///
+    /// The op rides the feature gate: a host whose `hello.features` omits
+    /// `invokes` is never sent it. Both that local refusal and the
+    /// host-side one (a host whose table is empty, or an
+    /// [as-written](Self::as_written) client on an old host) read as an
+    /// **empty table**, never an error — falling back to schema files is
+    /// the op's documented contract, so `Ok(vec![])` is the one answer a
+    /// caller has to handle. Every other failure (transport, auth, a
+    /// malformed reply) is an `Err`.
+    ///
+    /// # Errors
+    ///
+    /// A transport failure, the host's error on `ok: false` other than
+    /// `unsupported_op`, or a successful reply whose `invokes` field is
+    /// absent, `null`, or unparsable — a malformed answer, never the
+    /// empty table a host with nothing to declare refuses the op for.
+    pub fn invoke_table(&mut self) -> Result<Vec<crate::invoke::InvokeSpec>, String> {
+        match self.gated(Op::Invokes) {
+            Ok(resp) => crate::invoke::InvokeSpec::table_from(resp.result.as_ref()),
+            Err(err) if crate::protocol::is_unsupported_op(&err) => Ok(Vec::new()),
+            Err(err) => Err(err),
+        }
+    }
+
     /// `events` — poll the host's bounded event stream (M9).
     /// `since` returns events with `seq > N` (`None` → all retained);
     /// the reply's `latest` is the cursor for the next poll. Fails on

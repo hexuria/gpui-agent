@@ -23,7 +23,7 @@
       "verified": true,
       "required": ["id"],
       "args": {
-        "id": { "type": "number", "required": true }
+        "id": { "type": "integer", "required": true }
       },
       "result": { "id": "u64", "title": "string", "done": "bool" },
       "keywords": ["toggle", "check", "complete", "todo"]
@@ -37,7 +37,7 @@
       "verified": true,
       "required": ["id"],
       "args": {
-        "id": { "type": "number", "required": true }
+        "id": { "type": "integer", "required": true }
       },
       "result": { "id": "u64", "title": "string", "done": "bool" },
       "keywords": ["delete", "remove", "todo"]
@@ -52,6 +52,19 @@
       "args": {},
       "result": [{ "id": "u64", "title": "string", "done": "bool" }],
       "keywords": ["list", "todos", "items"]
+    },
+    {
+      "name": "nav.go",
+      "kind": "invoke",
+      "description": "Navigate to a page (`todos` or `settings`).",
+      "effects": ["write"],
+      "idempotent": true,
+      "verified": true,
+      "required": ["page"],
+      "args": {
+        "page": { "type": "string", "required": true }
+      },
+      "keywords": ["nav", "navigate", "page", "settings", "todos"]
     },
     {
       "name": "todo.toggle_sidebar",

@@ -66,6 +66,7 @@ servers close on bad JSON the same way.
 | `keybindings` | | List `{id, chord, scope, dangerous}`. Alias `keybinding.list`. |
 | `assert` | `target`, optional `name`/`value`/`view`/`role`/`checked`/`exists`/`visible`/`in_viewport`/`state`/`states` | Check snapshot fields. `exists` is tree presence. `visible` is host-declared. `in_viewport` is geometry (see below). |
 | `invoke` | `name`, `args` | Named host command **defined by the app** |
+| `invokes` | | List the host's declared invoke table: `{"invokes":[{name, description, effects, idempotent, args}…]}`. Read-only; a host without a table refuses with `unsupported_op` and omits `invokes` from `hello.features`, so clients fall back to schema files |
 | `wait` | optional `timeout_ms` | `None`: immediate hello (even if `ready: false`). `Some(ms)`: poll `hello.ready` until true or `wait timed out` (sleep ≤ 10 ms between polls) |
 | `wait_until` | `timeout_ms`, same fields as `assert` | Poll `assert` until ok or `wait_until timed out: …`. **Not** a `wait` extension — `wait` stays ready/paint only. |
 | `screenshot` | optional `path`, optional `mode` (`viewport` \| `scrolled`, default **viewport**), optional `target`, optional `max_height_px` | Observe-only PNG of the **app surface**. Host writes `path` locally (not on the NDJSON line). Default `mode=viewport` is unchanged: the painted window. `mode=scrolled` requires `target` (stable scroll-view id): the host sets scroll offset, waits for paint, captures tiles, stitches, and restores the original offset (semantic scroll API — **not** OS HID / virtual wheel). Headless / daemon / default GUI client / Linux / Windows return `screenshot_unavailable` instead of a fake image (including scrolled). macOS `todo --features embedded-host` writes **this window** via `screencapture -l` (Screen Recording); scrolled stitches those tiles. Never the full desktop. Offscreen `render_to_image` is out of MVP. |
@@ -582,7 +583,20 @@ The host drops the blob after its last chunk and holds at most four.
 ## Named commands (`invoke`)
 
 `invoke.name` is an **app-defined** string. The protocol does not
-reserve a vocabulary. The sample todo host implements:
+reserve a vocabulary on the wire — but invoke and protocol names share
+one namespace in the recipe tooling, so a table row named like a wire
+`op` tag (`click`, `press`, `scroll`, the `keybinding.list` alias, …)
+or repeating an argument name is refused there. App-prefixed names
+(`todo.add`) keep the namespaces apart. A host declares its names once
+in its invoke table (`AgentHost::invokes`); the read-only `invokes` op
+serves that declaration, and the shared dispatch holds the host to it —
+an `invoke` call the rows do not admit (unknown name, missing required
+argument, undeclared argument, mistyped value) is refused before the
+host's `dispatch` runs. A host without a table (the default) is
+unchecked: `invoke` calls pass to `dispatch` exactly as they did before
+tables existed. What runs after the gate stays app-owned — the table is
+metadata plus the names-and-types gate, not a dispatch mechanism. The
+sample todo host's table:
 
 | Name | Args | Result |
 | --- | --- | --- |
@@ -590,6 +604,7 @@ reserve a vocabulary. The sample todo host implements:
 | `todo.toggle` | `{ "id": 1 }` | updated item |
 | `todo.delete` | `{ "id": 1 }` | deleted item |
 | `todo.list` | `{}` | array of items |
+| `nav.go` | `{ "page": "todos" \| "settings" }` | — (navigates; assert the page root) |
 | `todo.toggle_sidebar` | `{}` | `{ "sidebar_open": bool }` — demo of `visible` on `todo-nav` |
 
 Those names are demo-only. A settings app might expose `prefs.set`;

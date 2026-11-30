@@ -104,8 +104,17 @@ fn recipe_run_with_a_missing_session_prints_an_envelope() {
 /// twice, as recipe text is: the request line still has both.
 #[test]
 fn mcp_recipe_object_with_a_duplicate_key_is_refused() {
+    // A live host: MCP recipe tools validate against the host's invoke
+    // table, so the control recipe needs the table read to succeed.
+    let store = Arc::new(Mutex::new(TodoStore::new(PlatformKind::Headless)));
+    let (addr, shutdown) = spawn_host(
+        "127.0.0.1:0".parse().expect("test fixture"),
+        Some("t".to_string()),
+        store,
+    )
+    .expect("bind");
     let mut child = cli_bin()
-        .args(["--addr", "127.0.0.1:1", "--token", "t", "mcp"])
+        .args(["--addr", &addr.to_string(), "--token", "t", "mcp"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -153,6 +162,7 @@ fn mcp_recipe_object_with_a_duplicate_key_is_refused() {
         replies[1]
     );
     assert_eq!(text(&replies[1])["ok"], true, "{}", replies[1]);
+    shutdown.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[test]

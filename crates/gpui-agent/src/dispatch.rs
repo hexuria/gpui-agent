@@ -294,6 +294,23 @@ pub fn handle_request_cached(
             resp.result = Some(crate::keybinding_list_json(&host.keybindings()));
             resp
         }
+        Op::Invokes => {
+            // Read-only, answered here for every host. An empty table is
+            // the default, so the op fails closed exactly as an old host
+            // does: `unsupported_op`, and `hello.features` omits the
+            // capability (see `hello_response`).
+            let table = host.invokes();
+            if table.is_empty() {
+                Response::err(
+                    req.id,
+                    crate::protocol::unsupported_op(crate::protocol::INVOKES_FEATURE),
+                )
+            } else {
+                let mut resp = Response::ok(&req.id);
+                resp.result = Some(crate::invoke::invoke_table_json(&table));
+                resp
+            }
+        }
         Op::Events { since, limit } => match host.event_ring() {
             None => Response::err(req.id, "events unsupported on this host"),
             Some(ring) => {
@@ -329,6 +346,31 @@ pub fn handle_request_cached(
             }
             Err(error) => Response::err(req.id, error),
         },
+        Op::Invoke { name, args } => {
+            // A host that publishes a table is bound by it: an unknown
+            // name, a missing required argument, an undeclared name or a
+            // mistyped value is refused here, before `dispatch` — the
+            // table the host serves is the table it is held to, never a
+            // listing its own dispatch ignores. An empty table is the
+            // legacy shape: hosts built before tables existed answer
+            // invoke names the SDK knows nothing about (the 0.1 nsh
+            // adapter's `press`/`scroll`/…), so nothing is checked and
+            // `dispatch` decides exactly as before.
+            let table = host.invokes();
+            if !table.is_empty() {
+                if let Err(error) = crate::invoke::check_invoke_args(&table, &name, &args) {
+                    return Response::err(req.id, error);
+                }
+            }
+            match host.dispatch(&Op::Invoke { name, args }) {
+                Ok(result) => {
+                    let mut resp = Response::ok(req.id);
+                    resp.result = result.value;
+                    resp
+                }
+                Err(error) => Response::err(req.id, error),
+            }
+        }
         other => {
             // Ops added after the first protocol 2 release are refused
             // here unless the host lists them, so every host answers an
@@ -529,6 +571,14 @@ fn hello_response(host: &dyn AgentHost, id: &str, expected_token: Option<&str>) 
     }
     if host.event_ring().is_some() && !hello.features.iter().any(|f| f == "events") {
         hello.features.push("events".into());
+    }
+    if !host.invokes().is_empty()
+        && !hello
+            .features
+            .iter()
+            .any(|f| f == crate::protocol::INVOKES_FEATURE)
+    {
+        hello.features.push(crate::protocol::INVOKES_FEATURE.into());
     }
     resp.hello = Some(hello);
     resp
@@ -1054,6 +1104,215 @@ mod tests {
         let resp = handle_request(&mut host, Request::new("1", Op::Hello), None, None);
         let features = resp.hello.unwrap().features;
         assert!(features.iter().any(|f| f == "events"));
+    }
+
+    /// A host that publishes an invoke table (`invokes` feature fixture).
+    struct TableHost;
+
+    impl AgentHost for TableHost {
+        fn hello(&self) -> HelloInfo {
+            EmptyHost.hello()
+        }
+        fn snapshot(&self) -> UiTree {
+            EmptyHost.snapshot()
+        }
+        fn dispatch(&mut self, _op: &Op) -> Result<DispatchResult, String> {
+            Err("unsupported".into())
+        }
+        fn invokes(&self) -> Vec<crate::invoke::InvokeSpec> {
+            vec![
+                crate::invoke::InvokeSpec::new("demo.ping", "Answer a ping.")
+                    .with_effects(vec![crate::invoke::InvokeEffect::Read])
+                    .idempotent()
+                    .with_arg(crate::invoke::InvokeArg::optional(
+                        "seed",
+                        crate::invoke::InvokeArgType::String,
+                    )),
+            ]
+        }
+    }
+
+    #[test]
+    fn invokes_op_lists_the_table() {
+        let mut host = TableHost;
+        let resp = handle_request(&mut host, Request::new("1", Op::Invokes), None, None);
+        assert!(resp.ok, "{resp:?}");
+        let rows = resp.result.expect("invokes result")["invokes"]
+            .as_array()
+            .expect("invokes array")
+            .clone();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "demo.ping");
+        assert_eq!(rows[0]["effects"], serde_json::json!(["read"]));
+        assert_eq!(rows[0]["idempotent"], true);
+        assert_eq!(
+            rows[0]["args"],
+            serde_json::json!([{"name": "seed", "type": "string", "required": false}])
+        );
+    }
+
+    #[test]
+    fn invokes_op_fails_closed_without_a_table() {
+        let mut host = EmptyHost;
+        let resp = handle_request(&mut host, Request::new("1", Op::Invokes), None, None);
+        assert!(!resp.ok);
+        let error = resp.error.expect("error");
+        assert!(
+            crate::protocol::is_unsupported_op(&error),
+            "empty table must read exactly like an old host: {error}"
+        );
+        assert_eq!(crate::error_code::error_code_of(&error), "unsupported_op");
+    }
+
+    #[test]
+    fn hello_advertises_invokes_only_with_a_table() {
+        let mut bare = EmptyHost;
+        let resp = handle_request(&mut bare, Request::new("1", Op::Hello), None, None);
+        let features = resp.hello.unwrap().features;
+        assert!(!features.iter().any(|f| f == "invokes"));
+
+        let mut host = TableHost;
+        let resp = handle_request(&mut host, Request::new("1", Op::Hello), None, None);
+        let features = resp.hello.unwrap().features;
+        assert!(features.iter().any(|f| f == "invokes"));
+    }
+
+    #[test]
+    fn invokes_op_never_reaches_host_dispatch() {
+        // The shared dispatch answers the op itself: a host whose own
+        // `dispatch` errors on everything still lists its table.
+        let mut host = TableHost;
+        let resp = handle_request(&mut host, Request::new("1", Op::Invokes), None, None);
+        assert!(resp.ok, "{resp:?}");
+    }
+
+    /// A host whose `dispatch` accepts every invoke — the shape the
+    /// central table check exists for. Whatever the table declares,
+    /// this dispatch would run the call; only the shared gate holds the
+    /// host to what it publishes. `dispatched` records what got through.
+    struct PermissiveHost {
+        table: Vec<crate::invoke::InvokeSpec>,
+        dispatched: Vec<String>,
+    }
+
+    impl AgentHost for PermissiveHost {
+        fn hello(&self) -> HelloInfo {
+            EmptyHost.hello()
+        }
+        fn snapshot(&self) -> UiTree {
+            EmptyHost.snapshot()
+        }
+        fn dispatch(&mut self, op: &Op) -> Result<DispatchResult, String> {
+            if let Op::Invoke { name, .. } = op {
+                self.dispatched.push(name.clone());
+            }
+            Ok(DispatchResult::empty())
+        }
+        fn invokes(&self) -> Vec<crate::invoke::InvokeSpec> {
+            self.table.clone()
+        }
+    }
+
+    fn permissive_table_host() -> PermissiveHost {
+        PermissiveHost {
+            table: vec![
+                crate::invoke::InvokeSpec::new("demo.ping", "Answer a ping.").with_arg(
+                    crate::invoke::InvokeArg::required(
+                        "seed",
+                        crate::invoke::InvokeArgType::String,
+                    ),
+                ),
+            ],
+            dispatched: Vec::new(),
+        }
+    }
+
+    fn invoke_req(name: &str, args: serde_json::Value) -> Request {
+        Request::new(
+            "1",
+            Op::Invoke {
+                name: name.into(),
+                args,
+            },
+        )
+    }
+
+    #[test]
+    fn an_unknown_invoke_is_refused_before_dispatch() {
+        // The permissive dispatch answers `Ok` to everything, so a
+        // refusal here can only come from the table gate — and an empty
+        // `dispatched` proves nothing ran.
+        let mut host = permissive_table_host();
+        let resp = handle_request(
+            &mut host,
+            invoke_req("demo.nuke", serde_json::json!({})),
+            None,
+            None,
+        );
+        assert!(!resp.ok, "{resp:?}");
+        assert_eq!(resp.error.as_deref(), Some("unknown invoke `demo.nuke`"));
+        assert!(
+            host.dispatched.is_empty(),
+            "the refusal is pre-dispatch: {:?}",
+            host.dispatched
+        );
+    }
+
+    #[test]
+    fn missing_mistyped_and_undeclared_invoke_args_are_refused_before_dispatch() {
+        let mut host = permissive_table_host();
+        for (args, detail) in [
+            (serde_json::json!({}), "missing required arg `seed`"),
+            (serde_json::json!({"seed": 5}), "must be string"),
+            (
+                serde_json::json!({"seed": "x", "junk": 1}),
+                "has no arg `junk`",
+            ),
+            (serde_json::json!([1]), "args must be an object"),
+        ] {
+            let resp = handle_request(&mut host, invoke_req("demo.ping", args.clone()), None, None);
+            assert!(!resp.ok, "{args} must not reach the permissive dispatch");
+            let error = resp.error.expect("error");
+            assert!(error.contains(detail), "{detail} not in {error}");
+            assert!(
+                host.dispatched.is_empty(),
+                "the refusal is pre-dispatch: {:?}",
+                host.dispatched
+            );
+        }
+    }
+
+    #[test]
+    fn an_invoke_the_table_admits_reaches_dispatch() {
+        let mut host = permissive_table_host();
+        let resp = handle_request(
+            &mut host,
+            invoke_req("demo.ping", serde_json::json!({"seed": "x"})),
+            None,
+            None,
+        );
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(host.dispatched, ["demo.ping"]);
+    }
+
+    #[test]
+    fn an_empty_table_leaves_invoke_legacy_unchecked() {
+        // Legacy passthrough: a host that publishes no table answers
+        // invoke names the SDK cannot know (the 0.1 nsh adapter's
+        // `press`/`scroll`/…). Nothing is refused here — `dispatch`
+        // decides, byte for byte as before tables existed.
+        let mut host = PermissiveHost {
+            table: Vec::new(),
+            dispatched: Vec::new(),
+        };
+        let resp = handle_request(
+            &mut host,
+            invoke_req("press", serde_json::json!({"anything": true})),
+            None,
+            None,
+        );
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(host.dispatched, ["press"]);
     }
 
     #[test]

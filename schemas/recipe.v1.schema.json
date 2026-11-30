@@ -225,6 +225,37 @@
           "additionalProperties": false
         },
         {
+          "title": "invokes",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "invokes"
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
           "title": "events",
           "type": "object",
           "properties": {

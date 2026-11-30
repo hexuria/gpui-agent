@@ -7,8 +7,8 @@ use gpui_agent::CallFailure;
 use gpui_agent::client::AgentClient;
 use gpui_agent_recipe::{
     RecipeError, RecipeErrorCode, RunError, RunOptions, ScreenshotCapture, compile_plan,
-    order_check, parse_recipe, registry_from_schema_paths, resolve_intent, run_plan,
-    validate_recipe,
+    merge_live_invokes, order_check, parse_recipe, registry_from_schema_paths, resolve_intent,
+    run_plan, validate_recipe,
 };
 
 #[derive(Debug, Subcommand)]
@@ -59,7 +59,30 @@ pub(crate) fn run(
     command: RecipeCommand,
     schema_paths: &[PathBuf],
 ) -> Result<()> {
-    let registry = registry_from_schema_paths(schema_paths).map_err(anyhow::Error::new)?;
+    // Rejected before any host contact: typed, so `main` prints its envelope.
+    if matches!(
+        &command,
+        RecipeCommand::Run {
+            screenshot_flagged: true,
+            screenshot_dir: None,
+            ..
+        }
+    ) {
+        return Err(anyhow::Error::new(CallFailure::with_code(
+            "--screenshot-flagged requires --screenshot-dir DIR",
+            gpui_agent::error_code::BAD_REQUEST,
+            None,
+        )));
+    }
+    let mut client = client;
+    let mut registry = registry_from_schema_paths(schema_paths).map_err(anyhow::Error::new)?;
+    if let Some(client) = client.as_mut() {
+        // A client means a target host was chosen (`recipe run` always has
+        // one; validate/plan/resolve only when the user named a target):
+        // the live table is authoritative for every invoke it names, and
+        // a host without one leaves the files exactly as they were.
+        merge_live_invokes(&mut registry, client).map_err(anyhow::Error::new)?;
+    }
     match command {
         RecipeCommand::Validate { path } => {
             let recipe = parse_recipe(&path).map_err(anyhow::Error::new)?;
@@ -102,14 +125,8 @@ pub(crate) fn run(
             screenshot_flagged,
         } => {
             let mut client = client.context("recipe run needs a client")?;
-            // Rejected before running: typed, so `main` prints its envelope.
-            if screenshot_flagged && screenshot_dir.is_none() {
-                return Err(anyhow::Error::new(CallFailure::with_code(
-                    "--screenshot-flagged requires --screenshot-dir DIR",
-                    gpui_agent::error_code::BAD_REQUEST,
-                    None,
-                )));
-            }
+            // `--screenshot-flagged` without a dir is already refused at
+            // the top of `run`, before any host contact.
             let recipe = parse_recipe(&path).map_err(anyhow::Error::new)?;
             let set = parse_set(&set)?;
             let plan = compile_plan(&recipe, &set, &registry).map_err(anyhow::Error::new)?;

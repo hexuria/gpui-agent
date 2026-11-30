@@ -481,6 +481,20 @@ pub enum Op {
     /// Alias `keybinding.list` is accepted on the wire.
     #[serde(alias = "keybinding.list")]
     Keybindings,
+    /// List the host's declared invoke table:
+    /// `{"invokes":[{name,description,effects,idempotent,args}…]}`.
+    ///
+    /// Read-only. Hosts without a table (the default) refuse it with
+    /// `unsupported_op` and omit `invokes` from `hello.features`, so a
+    /// client falls back to schema files exactly as before.
+    ///
+    /// Rust API consequence: the wire change is additive (a pre-feature
+    /// client never sends the op, a pre-feature host refuses it), but
+    /// `Op` stays exhaustive for 0.3.0 compatibility — the convention
+    /// the enum's `exhaustive_enums` expect documents — so a downstream
+    /// `match` without a wildcard arm gains a variant to handle on
+    /// upgrade, the same compile-time cost every additive op carries.
+    Invokes,
     /// Check a node against an [`AssertSpec`]; failure is `assert_failed`.
     Assert {
         /// The predicate to check.
@@ -1029,6 +1043,59 @@ pub const TEXT_PLACEMENT_FEATURE: &str = "text_placement";
 /// `hello.features` capability for reporting caret and selection on
 /// editable nodes and read-backs.
 pub const CARET_SELECTION_FEATURE: &str = "caret_selection";
+
+/// `hello.features` capability for the read-only `invokes` op: the host
+/// publishes a non-empty invoke table (see [`crate::invoke`]).
+pub const INVOKES_FEATURE: &str = "invokes";
+
+/// Every `op` tag the protocol speaks, in [`Op`] declaration order, with
+/// the `keybinding.list` wire alias next to its own op.
+///
+/// Centralized so invoke tables can be refused when a row names one:
+/// invoke names share one namespace with protocol ops in every
+/// name-keyed consumer (the recipe registry above all), and an invoke
+/// called `press` or `scroll` would shadow — or be shadowed by — the
+/// protocol op, misvalidating both. `protocol_op_names_cover_every_op`
+/// pins the list against the enum, so a new op fails that test until
+/// its tag lands here.
+pub const PROTOCOL_OP_NAMES: &[&str] = &[
+    "hello",
+    "snapshot",
+    "revision",
+    "events",
+    "click",
+    "type",
+    "replace",
+    "set_value",
+    "key",
+    "keybinding",
+    "keybindings",
+    "keybinding.list",
+    "invokes",
+    "assert",
+    "invoke",
+    "wait",
+    "wait_until",
+    "shutdown",
+    "screenshot",
+    "blob",
+    "press",
+    "scroll",
+    "hover",
+    "drag",
+    "swipe",
+    "long_press",
+    "pinch",
+    "viewport",
+    "paste",
+    "system",
+];
+
+/// `true` when `name` is a protocol `op` tag (wire alias included), so
+/// no invoke table row may carry it — see [`PROTOCOL_OP_NAMES`].
+pub fn is_protocol_op_name(name: &str) -> bool {
+    PROTOCOL_OP_NAMES.contains(&name)
+}
 
 /// The `unsupported_op: <feature>` error a host returns for an op it
 /// does not implement.
@@ -1636,6 +1703,7 @@ impl Op {
             Self::Type { placement, .. } if !placement.is_default() => TEXT_PLACEMENT_FEATURE,
             Self::Paste { .. } => "paste",
             Self::System { action, .. } => action.feature(),
+            Self::Invokes => INVOKES_FEATURE,
             _ => return None,
         })
     }
@@ -2253,5 +2321,47 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// [`PROTOCOL_OP_NAMES`] is the reservation list invoke tables are
+    /// checked against, so it must be exactly the wire's op tags — no
+    /// missing variant (an invoke could shadow that op), no extra name
+    /// (a free invoke name would be needlessly refused). Serde's refusal
+    /// for a tag it does not know enumerates the ones it would take —
+    /// the wire truth, aliases included — so comparing against it is
+    /// self-maintaining: a new [`Op`] variant fails this test until its
+    /// tag lands in the list. (The enumeration's wording is serde's own;
+    /// a serde upgrade that rewords it fails loudly here, never silently.)
+    #[test]
+    fn protocol_op_names_cover_every_op() {
+        let error = serde_json::from_str::<Request>(r#"{"v":2,"id":"1","op":"__bogus__"}"#)
+            .unwrap_err()
+            .to_string();
+        let enumeration = error
+            .split("expected one of ")
+            .nth(1)
+            .expect("serde lists the accepted op tags");
+        // In "`hello`, `snapshot`, …" the names sit at the odd positions
+        // of a backtick split; the trailing " at line …" is an even one.
+        let wire: std::collections::BTreeSet<&str> =
+            enumeration.split('`').skip(1).step_by(2).collect();
+        assert!(
+            wire.len() > 1,
+            "serde's tag enumeration did not parse — has its wording changed? {error}"
+        );
+        let listed: std::collections::BTreeSet<&str> = PROTOCOL_OP_NAMES.iter().copied().collect();
+        assert_eq!(
+            listed.len(),
+            PROTOCOL_OP_NAMES.len(),
+            "PROTOCOL_OP_NAMES repeats a name"
+        );
+        assert_eq!(listed, wire, "PROTOCOL_OP_NAMES != the wire's op tags");
+        // The alias is real: it must keep parsing as `keybindings`.
+        let req: Request =
+            serde_json::from_str(r#"{"v":2,"id":"1","op":"keybinding.list"}"#).unwrap();
+        assert!(matches!(req.op, Op::Keybindings));
+        assert!(is_protocol_op_name("press"));
+        assert!(is_protocol_op_name("keybinding.list"));
+        assert!(!is_protocol_op_name("todo.add"));
     }
 }

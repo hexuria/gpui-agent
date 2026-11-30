@@ -345,9 +345,69 @@ stays literal, and `$$<step>.node` is the escaped literal spelling.
 ### `invoke` and app schemas
 
 Protocol ops are always allowed. `invoke` is allowed only for names
-registered in an app schema file, loaded with `--schema PATH`
-(repeatable) or `GPUI_AGENT_SCHEMA` (OS path list). MCP recipe tools
-also take a `schema` argument. Sample: `examples/schemas/todo.json`.
+registered in an app schema — and there are two schema sources:
+
+1. **The live host's invoke table.** A host that declares its invokes in
+   a table (see [INTEGRATING.md](INTEGRATING.md#the-invoke-table)) serves
+   them over the read-only `invokes` op. Whenever a recipe command has a
+   client — `recipe run` always, `recipe validate` / `plan` / `resolve`
+   when you name a target with `--addr`, `--connect` or `--session` on
+   the command line, and every MCP recipe tool — the table is read
+   and merged before anything is validated or compiled. Only the command
+   line counts: the matching environment variables are ambient, often
+   set for a whole shell or CI job, sometimes stale — an offline
+   validation must not dial out, or fail on a dangling
+   `GPUI_AGENT_SESSION`, because one is set. Without a target the
+   read-only commands stay offline exactly as before: no dial-out,
+   files only.
+2. **Schema files**, loaded with `--schema PATH` (repeatable) or
+   `GPUI_AGENT_SCHEMA` (OS path list). MCP recipe tools also take a
+   `schema` argument. Sample: `examples/schemas/todo.json`. Files are
+   the offline source, and the fallback for a host without a table: a
+   host built before the op existed, or one that declares no table,
+   reads exactly as an empty merge and validation is the files', byte
+   for byte.
+
+When both sources name the same invoke **the live host wins**: the file
+was always a hand-written copy of what the app answers, and the app is
+the authority. The live row replaces the file row whole — including
+dropping file-only extras the table does not carry (`keywords`,
+`result` hints) — so a stale file can never quietly override the app.
+And the authority is the whole table, not just the rows it names: the
+host's pre-dispatch gate refuses every invoke its table does not
+declare, so a file-only invoke row describes a call the connected host
+would reject — validating it would approve a recipe that cannot run.
+**File rows of kind `invoke` the table does not name are pruned** when a
+non-empty table merges. Pruning rather than hard-failing is deliberate:
+a broad multi-app schema file must not become an error just because the
+connected host is one of the apps it describes. The cost is the mirror
+image — a merged registry is bound to the one host whose table it read,
+so a recipe aimed at a *different* app no longer validates against it;
+validate those offline, or one host at a time. Rows that are not
+invokes are never the table's business and survive untouched: stable-id
+schemas (`todo-input`) and the protocol ops. Two shapes keep the files
+authoritative exactly as before: an **empty** table — a host built
+before the op existed, one that declares nothing, or a foreign host's
+successful `{"invokes": []}`, a permitted empty-table representation —
+merges nothing and prunes nothing; and offline validation never merges
+at all. Collisions and malformed rows are errors
+instead (`recipe_invalid_schema`): the table repeating a name; a row
+naming any protocol `op` tag — `click`, `press`, `scroll`, `keybinding.list`,
+registered in the schema registry or not, because invoke and protocol
+names share one namespace in every consumer; a row naming a registered
+schema that is not an invoke at all (an invoke called `todo-input`
+collides with the stable id); or a row repeating an argument name (the
+host dispatches first-match while a schema converts last-wins — one
+name cannot mean two arguments). All of them are host naming bugs;
+invokes belong in an app-prefixed namespace.
+
+The merge failing is a hard error, never a silent file fallback: an
+unreachable host, an auth refusal, or a malformed reply is
+`recipe_live_schema`. The token rules do not change — validate/plan/
+resolve never require a token of their own, but a host that requires
+one refuses the read and its refusal is what surfaces. `recipe run` is
+unchanged: it required the token before, and the read rides the same
+authenticated session.
 
 `validate` checks each `invoke` step against its schema:
 
@@ -362,7 +422,15 @@ also take a `schema` argument. Sample: `examples/schemas/todo.json`.
   `object`, `array`; other type names are not checked). An arg that
   still contains a placeholder is type-checked after binding.
 
-Violations are `recipe_invalid_args`.
+Violations are `recipe_invalid_args`. The host's shared dispatch runs
+the same names-and-types check again before dispatch
+(`check_invoke_args` against the published table, centrally, for every
+host that declares one — handler bodies stay in the app's own
+`dispatch`), so the table the app serves is the table it is held to —
+and a recipe validated live cannot drift away from what the app would
+answer. This is what keeps names like `nav.go` honest: the demo host
+declares it once in its table, and validation, the wire listing, and
+the pre-dispatch argument check all read that one row.
 
 ### Confirmation
 
@@ -429,13 +497,17 @@ assert todo-item-1 checked=true
 
 | Command | Host | Token | Does |
 | --- | --- | --- | --- |
-| `recipe validate <path>` | No | No | Parse and check every rule above |
-| `recipe plan <path> [--set k=v]… [--order-check]` | No | No | Validate, bind params, print the [plan](#plan) |
+| `recipe validate <path>` | Only with `--addr` / `--connect` / `--session` | No | Parse and check every rule above |
+| `recipe plan <path> [--set k=v]… [--order-check]` | Only with `--addr` / `--connect` / `--session` | No | Validate, bind params, print the [plan](#plan) |
 | `recipe run <path> [--set k=v]… [--yes] [--receipt-out FILE] [--screenshot-dir DIR [--screenshot-flagged]]` | Yes | Yes | Plan, run, print the [receipt](#receipt) |
-| `recipe resolve '<intent>'` | No | No | Experimental. Map prose to a schema-backed op, or fail |
+| `recipe resolve '<intent>'` | Only with `--addr` / `--connect` / `--session` | No | Experimental. Map prose to a schema-backed op, or fail |
 
 All take `--schema PATH`. `recipe run` requires a non-empty
-`GPUI_AGENT_TOKEN` or `--token`, the same value as the host.
+`GPUI_AGENT_TOKEN` or `--token`, the same value as the host. Whenever a
+command has a host — `run` always, the others when a target is named —
+the host's live invoke table is the authoritative schema source (see
+[`invoke` and app schemas](#invoke-and-app-schemas)); a host without a
+table leaves the files exactly as they were.
 
 ```bash
 export GPUI_AGENT_TOKEN=dev-secret
@@ -554,7 +626,8 @@ violation rather than the first.
 | `recipe_missing_param` | plan, run | A required param has no value |
 | `recipe_unknown_param` | plan, run | A value for a param the recipe does not declare |
 | `recipe_invalid_param_value` | plan, run | A value fails its param's `type`, `enum`, or `pattern`, or does not convert to the arg's schema type |
-| `recipe_invalid_schema` | all | A `--schema` file is invalid or redefines a name |
+| `recipe_invalid_schema` | all | A `--schema` file is invalid or redefines a name, or a live invoke table repeats a name / collides with a protocol op or stable id |
+| `recipe_live_schema` | all | The target host's live invoke table could not be read (connect, auth, or a malformed reply) — no silent file fallback |
 | `recipe_unresolved` | resolve | The intent did not map to exactly one op |
 
 `plan` and `run` validate first, so they can raise every `validate`
@@ -607,6 +680,7 @@ as equivalent to holding the token.
 | Caps | Line, connection, idle, and mailbox caps are unchanged. The 256-step cap is extra |
 | No OS input | `delivery` defaults to `semantic`; `virtual` is in-process. Screenshots are observe-only and never the desktop |
 | No shell | Validate, plan, run, and resolve never spawn a process. `invoke` is an in-process host callback, and only for names in the schema |
+| Live reads | The only network read validation adds is the read-only `invokes` op, and only when a target host was already named (`--addr` / `--connect` / `--session`, or `recipe run` / `mcp` which are host-connected by definition). Offline validation dials nothing |
 | Exit | Plans with an exit effect require `--yes` |
 
 Full threat model: [SECURITY.md](SECURITY.md#recipes).

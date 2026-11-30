@@ -43,6 +43,9 @@ pub enum RecipeErrorCode {
     Unconfirmed,
     /// A schema file or schema row is invalid, or two schemas share a name.
     InvalidSchema,
+    /// The live invoke table of the target host could not be read
+    /// (connect, auth, or a malformed reply).
+    LiveSchema,
     /// An intent could not be resolved to exactly one schema-backed op.
     Unresolved,
 }
@@ -67,6 +70,7 @@ impl RecipeErrorCode {
             Self::InvalidArgs => "recipe_invalid_args",
             Self::Unconfirmed => "recipe_unconfirmed",
             Self::InvalidSchema => "recipe_invalid_schema",
+            Self::LiveSchema => "recipe_live_schema",
             Self::Unresolved => "recipe_unresolved",
         }
     }

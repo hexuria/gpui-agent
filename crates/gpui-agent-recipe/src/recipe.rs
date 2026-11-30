@@ -1498,6 +1498,7 @@ fn collect_placeholders_in_op(op: &Op, out: &mut BTreeSet<String>) {
         | Op::Shutdown
         | Op::Wait { .. }
         | Op::Keybindings
+        | Op::Invokes
         | Op::Events { .. }
         | Op::Revision => {}
         Op::WaitUntil { spec, .. } | Op::Assert { spec } => {
@@ -1709,6 +1710,7 @@ fn substitute_op_in_place(op: &mut Op, set: &BTreeMap<String, String>) -> Result
         | Op::Shutdown
         | Op::Wait { .. }
         | Op::Keybindings
+        | Op::Invokes
         | Op::Events { .. }
         | Op::Revision => Ok(()),
         Op::WaitUntil { spec, .. } | Op::Assert { spec } => substitute_assert_spec(spec, set),
