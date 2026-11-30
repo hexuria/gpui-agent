@@ -2542,14 +2542,21 @@ fn apply_assert_kv(spec: &mut AssertSpec, key: &str, raw: &str) -> Result<(), St
         "exists" => spec.exists = Some(parse_bool(raw)?),
         "visible" => spec.visible = Some(parse_bool(raw)?),
         "in_viewport" | "in-viewport" => spec.in_viewport = Some(parse_bool(raw)?),
-        "state" => spec.state = Some(raw.into()),
+        "state" => {
+            if spec.state.is_some() {
+                return Err("duplicate assert field `state`".into());
+            }
+            spec.state = Some(raw.into());
+        }
         "states" => {
-            spec.states = raw
-                .split(',')
-                .map(str::trim)
-                .filter(|state| !state.is_empty())
-                .map(str::to_string)
-                .collect();
+            if !spec.states.is_empty() {
+                return Err("duplicate assert field `states`".into());
+            }
+            let states: Vec<String> = raw.split(',').map(str::trim).map(str::to_string).collect();
+            if states.iter().any(String::is_empty) {
+                return Err("assert field `states` has an empty entry".into());
+            }
+            spec.states = states;
         }
         "target" | "id" => spec.target = raw.into(),
         other => return Err(format!("unknown assert field `{other}`")),
@@ -3308,6 +3315,31 @@ assert todo-item-1 name=$title checked=false
             .unwrap_err()
             .to_string();
         assert!(err.contains("unknown assert field"), "{err}");
+    }
+
+    #[test]
+    fn wants_assert_states_reject_duplicates_and_empty_entries() {
+        let recipe = parse_wants("assert item state=enabled states=focused,visible", "s").unwrap();
+        match &recipe.steps[0].op {
+            Op::Assert { spec } => {
+                assert_eq!(spec.state.as_deref(), Some("enabled"));
+                assert_eq!(spec.states, ["focused", "visible"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        for line in [
+            "assert item state=enabled state=focused",
+            "assert item states=enabled states=focused",
+            "assert item states=",
+            "assert item states=enabled,,focused",
+            "assert item states=,focused",
+        ] {
+            let err = parse_wants(line, "s").unwrap_err().to_string();
+            assert!(
+                err.contains("duplicate assert field") || err.contains("empty entry"),
+                "{line}: {err}"
+            );
+        }
     }
 
     #[test]

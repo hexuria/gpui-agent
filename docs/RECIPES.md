@@ -403,7 +403,9 @@ assert todo-item-1 checked=true
 - `assert <target>` takes `name=` / `value=` / `view=` / `role=` / `checked=` /
   `state="exact state"` / `states="one,two"` / `--absent` / `--visible` /
   `--in-viewport`. `state` and every `states` entry must exactly match an
-  entry in the node's `states` list.
+  entry in the node's `states` list. `states` is comma-separated, must not be
+  empty or contain empty entries, and each of `state=` / `states=` may appear
+  at most once in one assert.
 - `wait_until --timeout-ms N` takes the same fields as `assert`.
 - `--screenshot` on a line marks the step.
 - An unknown op, a missing argument, or a bad assert field is
