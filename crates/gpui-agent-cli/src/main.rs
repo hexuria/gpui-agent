@@ -178,6 +178,12 @@ enum Command {
         /// `--in-viewport` or `--in-viewport true|false`. Geometry; fail closed if unknown.
         #[arg(long = "in-viewport", num_args = 0..=1, default_missing_value = "true")]
         in_viewport: Option<bool>,
+        /// Exact entry required in the node's states list.
+        #[arg(long)]
+        state: Option<String>,
+        /// Comma-separated or repeatable exact entries required in the node's states list.
+        #[arg(long, value_delimiter = ',')]
+        states: Vec<String>,
     },
     /// List the hosts published on this machine and the devices `adb`
     /// sees, with the local addresses forwarded to them.
@@ -484,6 +490,12 @@ enum Command {
         /// `--in-viewport` or `--in-viewport true|false`. Geometry; fail closed if unknown.
         #[arg(long = "in-viewport", num_args = 0..=1, default_missing_value = "true")]
         in_viewport: Option<bool>,
+        /// Exact entry required in the node's states list.
+        #[arg(long)]
+        state: Option<String>,
+        /// Comma-separated or repeatable exact entries required in the node's states list.
+        #[arg(long, value_delimiter = ',')]
+        states: Vec<String>,
     },
     /// Call a named host command the app registered.
     Invoke {
@@ -985,7 +997,12 @@ fn run() -> Result<()> {
             absent,
             visible,
             in_viewport,
+            state,
+            states,
         } => {
+            if states.iter().any(|entry| entry.trim().is_empty()) {
+                return Err(anyhow!("--states entries must not be empty"));
+            }
             let reply_timeout = request_timeout.unwrap_or_else(|| client.timeout());
             client.set_timeout(wait_reply_timeout(reply_timeout, Some(timeout_ms)));
             let spec = AssertSpec {
@@ -998,8 +1015,8 @@ fn run() -> Result<()> {
                 exists: Some(if absent { false } else { exists }),
                 visible,
                 in_viewport,
-                state: None,
-                states: Vec::new(),
+                state,
+                states,
             };
             print_resp(&call(client.call(&Op::WaitUntil { timeout_ms, spec }))?);
         }
@@ -1317,7 +1334,12 @@ fn run() -> Result<()> {
             absent,
             visible,
             in_viewport,
+            state,
+            states,
         } => {
+            if states.iter().any(|entry| entry.trim().is_empty()) {
+                return Err(anyhow!("--states entries must not be empty"));
+            }
             let spec = AssertSpec {
                 target: id,
                 name,
@@ -1328,8 +1350,8 @@ fn run() -> Result<()> {
                 exists: Some(if absent { false } else { exists }),
                 visible,
                 in_viewport,
-                state: None,
-                states: Vec::new(),
+                state,
+                states,
             };
             print_resp(&call(client.call(&Op::Assert { spec }))?);
         }
@@ -1801,6 +1823,28 @@ mod tests {
             about.to_ascii_lowercase().contains("experimental"),
             "{about}"
         );
+    }
+
+    #[test]
+    fn assert_state_flags_parse_single_and_comma_list() {
+        let cli = Cli::try_parse_from([
+            "gpui-agent",
+            "assert",
+            "--id",
+            "field",
+            "--state",
+            "masked",
+            "--states",
+            "focused,enabled",
+        ])
+        .expect("state flags");
+        match cli.command {
+            Command::Assert { state, states, .. } => {
+                assert_eq!(state.as_deref(), Some("masked"));
+                assert_eq!(states, ["focused", "enabled"]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

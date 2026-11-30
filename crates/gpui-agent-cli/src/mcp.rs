@@ -123,7 +123,9 @@ pub(crate) fn tools() -> Vec<Value> {
                     "checked": { "type": "boolean" },
                     "exists": { "type": "boolean" },
                     "visible": { "type": "boolean", "description": "Host-declared visibility (not exists, not in_viewport)." },
-                    "in_viewport": { "type": "boolean", "description": "Non-empty intersection with the painted window clip." }
+                    "in_viewport": { "type": "boolean", "description": "Non-empty intersection with the painted window clip." },
+                    "state": { "type": "string", "description": "Exact entry required in the node's states list." },
+                    "states": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Exact entries required in the node's states list." }
                 },
                 "required": ["timeout_ms"]
             }),
@@ -303,7 +305,9 @@ pub(crate) fn tools() -> Vec<Value> {
                     "checked": { "type": "boolean" },
                     "exists": { "type": "boolean" },
                     "visible": { "type": "boolean", "description": "Host-declared visibility." },
-                    "in_viewport": { "type": "boolean", "description": "Non-empty intersection with the painted window clip." }
+                    "in_viewport": { "type": "boolean", "description": "Non-empty intersection with the painted window clip." },
+                    "state": { "type": "string", "description": "Exact entry required in the node's states list." },
+                    "states": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Exact entries required in the node's states list." }
                 },
                 "required": []
             }),
@@ -1146,6 +1150,26 @@ fn parse_assert_spec(args: &Value) -> Result<AssertSpec, String> {
         .opt_string("target")
         .or_else(|| args.opt_string("id"))
         .ok_or_else(|| "missing string `target`".to_string())?;
+    let states = match args.get("states") {
+        None => Vec::new(),
+        Some(Value::Array(entries)) => {
+            let entries: Result<Vec<String>, String> = entries
+                .iter()
+                .map(|entry| {
+                    entry
+                        .as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| "`states` entries must be strings".to_string())
+                })
+                .collect();
+            let entries = entries?;
+            if entries.is_empty() || entries.iter().any(|entry| entry.trim().is_empty()) {
+                return Err("`states` must not be empty or contain empty entries".into());
+            }
+            entries
+        }
+        Some(_) => return Err("`states` must be an array of strings".into()),
+    };
     Ok(AssertSpec {
         target,
         name: args.opt_string("name"),
@@ -1156,8 +1180,8 @@ fn parse_assert_spec(args: &Value) -> Result<AssertSpec, String> {
         exists: args.get("exists").and_then(Value::as_bool),
         visible: args.get("visible").and_then(Value::as_bool),
         in_viewport: args.get("in_viewport").and_then(Value::as_bool),
-        state: None,
-        states: Vec::new(),
+        state: args.opt_string("state"),
+        states,
     })
 }
 
@@ -1629,12 +1653,33 @@ mod tests {
                 props.get("in_viewport").is_some(),
                 "{name} missing in_viewport"
             );
+            assert!(props.get("state").is_some(), "{name} missing state");
+            assert!(props.get("states").is_some(), "{name} missing states");
         }
         let wait_until = tools()
             .into_iter()
             .find(|t| t["name"] == "wait_until")
             .unwrap();
         assert_eq!(wait_until["inputSchema"]["required"], json!(["timeout_ms"]));
+    }
+
+    #[test]
+    fn parse_assert_spec_wires_state_and_states() {
+        let spec = parse_assert_spec(&json!({
+            "target": "field",
+            "state": "masked",
+            "states": ["focused", "enabled"]
+        }))
+        .unwrap();
+        assert_eq!(spec.state.as_deref(), Some("masked"));
+        assert_eq!(spec.states, ["focused", "enabled"]);
+        for args in [
+            json!({"target": "field", "states": []}),
+            json!({"target": "field", "states": ["focused", ""]}),
+            json!({"target": "field", "states": "focused"}),
+        ] {
+            assert!(parse_assert_spec(&args).is_err(), "{args}");
+        }
     }
 
     #[test]
