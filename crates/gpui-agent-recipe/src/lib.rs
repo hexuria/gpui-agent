@@ -15,6 +15,8 @@
 //! screenshot-capture waves stay one request at a time so a failed write
 //! never continues the wave.
 
+/// The per-app recipe document schema (`recipe schema`).
+pub mod docschema;
 /// Typed errors with stable codes.
 pub mod error;
 /// Recipe params: bare names or typed entries.
@@ -34,6 +36,7 @@ pub mod run;
 /// Schema types (`OpSchema`, `Effect`, `SchemaKind`).
 pub mod schema;
 
+pub use docschema::{base_recipe_schema, recipe_schema_for_registry};
 pub use error::{RecipeError, RecipeErrorCode};
 pub use param::{Param, ParamType};
 pub use plan::{OrderCheck, PLAN_FORMAT_VERSION, Plan, PlannedStep, compile_plan, order_check};

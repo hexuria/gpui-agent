@@ -6,9 +6,9 @@ use clap::Subcommand;
 use gpui_agent::CallFailure;
 use gpui_agent::client::AgentClient;
 use gpui_agent_recipe::{
-    RecipeError, RecipeErrorCode, RunError, RunOptions, ScreenshotCapture, compile_plan,
-    merge_live_invokes, order_check, parse_recipe, registry_from_schema_paths, resolve_intent,
-    run_plan, validate_recipe,
+    RecipeError, RecipeErrorCode, RunError, RunOptions, ScreenshotCapture, base_recipe_schema,
+    compile_plan, merge_live_invokes, order_check, parse_recipe, recipe_schema_for_registry,
+    registry_from_schema_paths, resolve_intent, run_plan, validate_recipe,
 };
 
 #[derive(Debug, Subcommand)]
@@ -50,6 +50,10 @@ pub(crate) enum RecipeCommand {
         #[arg(long)]
         screenshot_flagged: bool,
     },
+    /// Print the recipe JSON Schema specialized for the app's invokes: one
+    /// `invoke` branch per invoke the registry knows, for editors. Offline
+    /// without a target; reads the live invoke table when one is named.
+    Schema,
     /// \[experimental\] Map a natural-language intent through the local schema registry.
     Resolve { intent: String },
 }
@@ -78,12 +82,19 @@ pub(crate) fn run(
     let mut registry = registry_from_schema_paths(schema_paths).map_err(anyhow::Error::new)?;
     if let Some(client) = client.as_mut() {
         // A client means a target host was chosen (`recipe run` always has
-        // one; validate/plan/resolve only when the user named a target):
-        // the live table is authoritative for every invoke it names, and
-        // a host without one leaves the files exactly as they were.
+        // one; validate/plan/schema/resolve only when the user named a
+        // target): the live table is authoritative for every invoke it
+        // names, and a host without one leaves the files exactly as they
+        // were.
         merge_live_invokes(&mut registry, client).map_err(anyhow::Error::new)?;
     }
     match command {
+        RecipeCommand::Schema => {
+            let schema = recipe_schema_for_registry(&base_recipe_schema(), &registry)
+                .map_err(anyhow::Error::new)?;
+            println!("{}", serde_json::to_string_pretty(&schema)?);
+            Ok(())
+        }
         RecipeCommand::Validate { path } => {
             let recipe = parse_recipe(&path).map_err(anyhow::Error::new)?;
             validate_recipe(&recipe, &registry).map_err(anyhow::Error::new)?;

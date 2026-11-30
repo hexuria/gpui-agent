@@ -13,6 +13,27 @@ The release also adds public invoke types rather than changing existing ones: `g
 `Registry::merge_live_table`, `registry_from_invoke_table`, `op_schema_from_invoke` and
 `schema_file_json_from_invoke_table`.
 
+- **Per-app recipe schemas: `gpui-agent recipe schema`.** Prints `schemas/recipe.v1.schema.json`
+  specialized for an app's invokes, so an editor or any JSON Schema validator can check an invoke
+  step's `args` before `recipe validate` runs. The generic `invoke` step branch is replaced by one
+  branch per invoke the registry knows: `name` pinned as a `const`, `args` built from the argument
+  specs (top-level types, `required` the union of the schema's list and the specs marked required,
+  embedded per-argument JSON Schemas reflected and composed with the type, closed
+  `additionalProperties` when the invoke lists its args — including `"args": {}` — and open when it
+  does not), a string holding a `$param` placeholder admitted for every typed argument, the `args`
+  key itself required when the invoke has required arguments, and `null` accepted when it has none —
+  mirroring validation reading missing or null `args` as `{}`. The invoke metadata is the same
+  registry validation uses: `--schema` files offline, the live host table merged in when a target is
+  named on the command line — never from ambient `GPUI_AGENT_ADDR`/`GPUI_AGENT_SESSION` alone.
+  `gpui-agent-recipe` gains the public `base_recipe_schema` and `recipe_schema_for_registry`; the
+  base schema is embedded in the crate (a test keeps it byte-identical to the workspace file) so the
+  published binary carries it. Generation compiles the schema offline before printing, and embedded
+  argument schemas using internal `$ref`/`$dynamicRef` keep their resource semantics through a
+  preserved or generated deterministic `urn:` `$id`. The generated schema stays an editor aid:
+  `$$` escaping, `$<step>.node` references, nested placeholders, unknown `needs`, cycles and param
+  usage remain `recipe validate`'s job, and the one-directional contract (what validation accepts,
+  the schema accepts) is pinned by the document-level parity test against the generated todo schema.
+
 - **Host-declared invoke tables.** A host declares each invoke once — name, description, effects,
   argument specs — in `AgentHost::invokes`, and everything reads the one table: the read-only
   `invokes` op serves it (`AgentClient::invoke_table` parses it), the shared dispatch runs

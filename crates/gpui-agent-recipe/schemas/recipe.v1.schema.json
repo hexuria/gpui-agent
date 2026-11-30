@@ -1,0 +1,2010 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/hexuria/gpui-agent/main/schemas/recipe.v1.schema.json",
+  "title": "gpui-agent recipe, format v1",
+  "description": "Structure of a recipe file. `gpui-agent recipe validate` additionally checks ids, needs, params, and invoke args against the app schema. See docs/RECIPES.md.",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "v": {
+      "const": 1,
+      "description": "Recipe format version. Defaults to 1."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "app": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "params": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+            "description": "A required string param."
+          },
+          {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+              },
+              "type": {
+                "enum": [
+                  "string",
+                  "number",
+                  "integer",
+                  "bool",
+                  "boolean"
+                ],
+                "description": "Defaults to string."
+              },
+              "required": {
+                "type": "boolean",
+                "description": "Defaults to true, or false when `default` is set."
+              },
+              "default": {
+                "type": [
+                  "string",
+                  "number",
+                  "boolean"
+                ]
+              },
+              "enum": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": [
+                    "string",
+                    "number",
+                    "boolean"
+                  ]
+                }
+              },
+              "pattern": {
+                "type": "string",
+                "description": "Regular expression the value must match. String params only."
+              },
+              "description": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "description": "Params bound by --set: bare names or typed entries. Each must be used as $name or ${name} in a step."
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "$ref": "#/$defs/step"
+      }
+    }
+  },
+  "required": [
+    "name",
+    "steps"
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "step": {
+      "oneOf": [
+        {
+          "title": "hello",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "hello"
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "snapshot",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "snapshot"
+            },
+            "since": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "format": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "json",
+                "compact",
+                null
+              ]
+            },
+            "fingerprints": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "revision",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "revision"
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "invokes",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "invokes"
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "events",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "events"
+            },
+            "since": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "limit": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 4294967295
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "click",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "click"
+            },
+            "target": {
+              "type": "string"
+            },
+            "delivery": {
+              "enum": [
+                "semantic",
+                "virtual"
+              ]
+            },
+            "expect_fingerprint": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "Node fingerprint from a snapshot; the step fails if the node changed."
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "target"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "type",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "type"
+            },
+            "target": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "delivery": {
+              "enum": [
+                "semantic",
+                "virtual"
+              ]
+            },
+            "expect_fingerprint": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "Node fingerprint from a snapshot; the step fails if the node changed."
+            },
+            "key_delay_ms": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10000,
+                  "description": "Type the text one character per request, this many milliseconds apart, as a person types (1 to 10000; the pauses together at most 120000)."
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "at": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Editable value containing one ^ caret marker."
+            },
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Place the caret before this text occurrence."
+            },
+            "after": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Place the caret after this text occurrence."
+            },
+            "nth": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "description": "One-based occurrence for before/after."
+            },
+            "start": {
+              "type": "boolean",
+              "description": "Type at the start of the value."
+            },
+            "end": {
+              "type": "boolean",
+              "description": "Type at the end of the value (the default)."
+            },
+            "replace_all": {
+              "type": "boolean",
+              "description": "Select all, then type over the selection."
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "target",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "replace",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "replace"
+            },
+            "target": {
+              "type": "string"
+            },
+            "delivery": {
+              "enum": [
+                "semantic",
+                "virtual"
+              ]
+            },
+            "expect_fingerprint": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "Node fingerprint from a snapshot; the step fails if the node changed."
+            },
+            "nth": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "description": "One-based occurrence for before/after."
+            },
+            "old": {
+              "type": "string",
+              "description": "Text occurrence selected before typing."
+            },
+            "new": {
+              "type": "string",
+              "description": "Replacement text typed over the selection."
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "target",
+            "old",
+            "new"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "set_value",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "set_value"
+            },
+            "target": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            },
+            "expect_fingerprint": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "Node fingerprint from a snapshot; the step fails if the node changed."
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "target",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "key",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "key"
+            },
+            "target": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            },
+            "delivery": {
+              "enum": [
+                "semantic",
+                "virtual"
+              ]
+            },
+            "expect_fingerprint": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "Node fingerprint from a snapshot; the step fails if the node changed."
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "target",
+            "key"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "keybinding",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "keybinding"
+            },
+            "binding": {
+              "type": "string"
+            },
+            "chord": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "scope": {
+              "type": "string",
+              "enum": [
+                "focused",
+                "global"
+              ]
+            },
+            "confirm": {
+              "type": "boolean"
+            },
+            "activate": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "binding",
+            "scope"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "keybindings",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "keybindings"
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "keybinding.list",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "keybinding.list"
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false,
+          "description": "Alias of `keybindings`."
+        },
+        {
+          "title": "assert",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "assert"
+            },
+            "target": {
+              "type": "string"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "value": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "role": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "checked": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "exists": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "visible": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "in_viewport": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "state": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Exact UiNode.states entry that must be present."
+            },
+            "states": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Exact UiNode.states entries; all must be present."
+            },
+            "view": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Expected editable value with ^ caret and [ ] selection markers."
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "target"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "invoke",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "invoke"
+            },
+            "name": {
+              "type": "string"
+            },
+            "args": {}
+          },
+          "required": [
+            "id",
+            "op",
+            "name"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "wait",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "wait"
+            },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "wait_until",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "wait_until"
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "target": {
+              "type": "string"
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "value": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "role": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "checked": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "exists": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "visible": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "in_viewport": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "state": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Exact UiNode.states entry that must be present."
+            },
+            "states": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Exact UiNode.states entries; all must be present."
+            },
+            "view": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Expected editable value with ^ caret and [ ] selection markers."
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "timeout_ms",
+            "target"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "shutdown",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "shutdown"
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "screenshot",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "screenshot"
+            },
+            "path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "viewport",
+                "scrolled"
+              ]
+            },
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "max_height_px": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "inline": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "blob",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "blob"
+            },
+            "blob": {
+              "type": "string"
+            },
+            "index": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "blob",
+            "index"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "press",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "press"
+            },
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "x": {
+              "anyOf": [
+                {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "y": {
+              "anyOf": [
+                {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "expect_fingerprint": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0,
+              "description": "Node fingerprint from a snapshot; the step fails if the node changed."
+            },
+            "within": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "x": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                      "description": "A $param bound before validation."
+                    }
+                  ]
+                },
+                "y": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                      "description": "A $param bound before validation."
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "x",
+                "y"
+              ],
+              "additionalProperties": false,
+              "description": "Aim inside target, in points from its top-left. Requires host feature press_within."
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "scroll",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "scroll"
+            },
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "x": {
+              "anyOf": [
+                {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "y": {
+              "anyOf": [
+                {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "dx": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "dy": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "scroll_until",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "scroll_until"
+            },
+            "target": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Container to scroll."
+            },
+            "x": {
+              "anyOf": [
+                {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "y": {
+              "anyOf": [
+                {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "dx": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "description": "Horizontal scroll delta. dx and dy may not both be zero for scroll_until; validation enforces this after defaults are applied."
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "dy": {
+              "anyOf": [
+                {
+                  "type": "number",
+                  "description": "Vertical scroll delta. dx and dy may not both be zero for scroll_until; validation enforces this after defaults are applied."
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "until": {
+              "type": "string",
+              "minLength": 1,
+              "description": "regex-lite pattern matched against a visible node's id or visible text after each snapshot."
+            },
+            "max_steps": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 50,
+                  "description": "Maximum scroll requests after the initial snapshot. Defaults to 10."
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "target",
+            "until"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "hover",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "hover"
+            },
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "x": {
+              "anyOf": [
+                {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "y": {
+              "anyOf": [
+                {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "drag",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "drag"
+            },
+            "from": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "to": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "x": {
+              "anyOf": [
+                {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "y": {
+              "anyOf": [
+                {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "dx": {
+              "anyOf": [
+                {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "dy": {
+              "anyOf": [
+                {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "swipe",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "swipe"
+            },
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "direction": {
+              "type": "string",
+              "enum": [
+                "up",
+                "down",
+                "left",
+                "right"
+              ]
+            },
+            "distance": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "direction"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "long_press",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "long_press"
+            },
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "x": {
+              "anyOf": [
+                {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "y": {
+              "anyOf": [
+                {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "duration_ms": {
+              "anyOf": [
+                {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                },
+                {
+                  "type": "string",
+                  "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                  "description": "A $param bound before validation."
+                }
+              ]
+            },
+            "within": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "x": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                      "description": "A $param bound before validation."
+                    }
+                  ]
+                },
+                "y": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    {
+                      "type": "string",
+                      "pattern": "^\\$([A-Za-z_][A-Za-z0-9_]*|\\{[A-Za-z_][A-Za-z0-9_]*\\})$",
+                      "description": "A $param bound before validation."
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "x",
+                "y"
+              ],
+              "additionalProperties": false,
+              "description": "Aim inside target, in points from its top-left. Requires host feature press_within."
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "pinch",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "pinch"
+            },
+            "target": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "scale": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "scale"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "viewport",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "viewport"
+            },
+            "width": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "height": {
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "preset": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "op"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "paste",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "paste"
+            },
+            "target": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "target",
+            "text"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "title": "system",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Unique step id. Never contains $params."
+            },
+            "needs": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true,
+              "description": "Ids of steps that must finish first."
+            },
+            "screenshot": {
+              "type": "boolean",
+              "description": "Capture an app-surface PNG after this step when the run has a screenshot dir."
+            },
+            "op": {
+              "const": "system"
+            },
+            "action": {
+              "type": "string",
+              "enum": [
+                "back",
+                "home",
+                "rotate",
+                "keyboard_show",
+                "keyboard_hide",
+                "background",
+                "foreground",
+                "open_url"
+              ]
+            },
+            "value": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "op",
+            "action"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

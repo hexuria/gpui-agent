@@ -121,7 +121,7 @@ const AFTER_HELP: &str = "\
 App-specific helpers (for example the sample todo app) live in examples/,
 not in this CLI. Navigate pages with click + assert on stable ids, or invoke
 a command the host registered. Batch many ops in one process
-with `recipe validate|plan|run` (JSON canonical; `.wants` also
+with `recipe validate|plan|schema|run` (JSON canonical; `.wants` also
 accepted — see docs/RECIPES.md). Host bind is default-deny: set
 GPUI_AGENT_TOKEN on the host. `recipe run` and `mcp` require a non-empty
 GPUI_AGENT_TOKEN or --token; set the same value on the host. Non-loopback
@@ -761,7 +761,7 @@ fn require_recipe_mcp_token(token: Option<&str>) -> Result<&str> {
 
 /// True when the user aimed the CLI at a host — `--addr`, `--connect` or
 /// `--session` typed on the command line. The read-only recipe commands
-/// (validate/plan/resolve) stay offline without one; with one they read
+/// (validate/plan/schema/resolve) stay offline without one; with one they read
 /// the host's live invoke table so validation matches what the app
 /// would actually answer. Only the command line counts: the matching
 /// environment variables are ambient — often set for a whole shell or CI
@@ -814,6 +814,7 @@ fn run() -> Result<()> {
         Command::Recipe {
             action: RecipeCommand::Validate { .. }
                 | RecipeCommand::Plan { .. }
+                | RecipeCommand::Schema
                 | RecipeCommand::Resolve { .. },
             ..
         }
@@ -930,7 +931,7 @@ fn run() -> Result<()> {
             })?;
             Some(connect(addr, request_timeout).with_token(token))
         } else {
-            // validate/plan/resolve reach the connected path only when the
+            // validate/plan/schema/resolve reach the connected path only when the
             // user named a target (`--addr` / `--connect` / `--session`):
             // validate against the live table. The token is used when one
             // is configured but never required — unless the host itself
@@ -1785,7 +1786,7 @@ mod tests {
             "help should not list a todo subcommand:\n{help}"
         );
         assert!(
-            help.contains("recipe validate|plan|run"),
+            help.contains("recipe validate|plan|schema|run"),
             "top-level help should point at recipes:\n{help}"
         );
     }
@@ -1819,7 +1820,7 @@ mod tests {
         );
 
         let help = recipe.render_long_help().to_string();
-        for name in ["validate", "plan", "run", "resolve"] {
+        for name in ["validate", "plan", "run", "schema", "resolve"] {
             assert!(help.contains(name), "missing {name} in:\n{help}");
         }
         let validate = recipe.find_subcommand("validate").expect("validate");
@@ -2140,6 +2141,19 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+
+        let schema_cmd = Cli::try_parse_from(["gpui-agent", "recipe", "schema"]).unwrap();
+        assert!(
+            matches!(
+                schema_cmd.command,
+                Command::Recipe {
+                    action: RecipeCommand::Schema,
+                    ..
+                }
+            ),
+            "unexpected {:?}",
+            schema_cmd.command
+        );
 
         let with_schema = Cli::try_parse_from([
             "gpui-agent",
