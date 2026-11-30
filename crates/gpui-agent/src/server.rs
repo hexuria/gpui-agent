@@ -95,6 +95,7 @@ impl std::fmt::Debug for AgentServer {
             .field("shutdown", &self.shutdown)
             .field("limits", &self.limits)
             .field("app", &self.app)
+            .field("executable", &self.executable)
             .finish()
     }
 }
