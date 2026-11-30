@@ -737,6 +737,10 @@ fn step_node_refs_in_text(input: &str, step_ids: &BTreeSet<String>) -> BTreeSet<
     let mut out = BTreeSet::new();
     let mut i = 0;
     while i < bytes.len() {
+        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'$') {
+            i += 2;
+            continue;
+        }
         if bytes[i] == b'$'
             && let Some((name, next)) = parse_placeholder_bytes(bytes, i)
             && bytes[next..].starts_with(b".node")

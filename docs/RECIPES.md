@@ -314,7 +314,9 @@ depends on the scroll step may use `$<step>.node` as a target, text value, or
 `until` pattern; it is filled just before that later step runs. The reference
 implies a dependency on the named step, so `.wants` can use it even though
 `.wants` cannot spell `needs`. The named step must exist and be a
-`scroll_until` step.
+`scroll_until` step. References are recognized only in the recipe as written,
+before params are bound: a `--set` value that happens to contain `$<step>.node`
+stays literal, and `$$<step>.node` is the escaped literal spelling.
 
 ### Scheduling
 

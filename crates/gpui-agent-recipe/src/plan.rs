@@ -42,6 +42,10 @@ pub struct PlannedStep {
     pub schema: Option<String>,
     /// Schema-declared idempotency flag.
     pub idempotent: bool,
+    /// `$<step>.node` references written in the unbound recipe. Bound values
+    /// and escaped literals that merely look like references are not in this set.
+    #[serde(skip)]
+    pub node_refs: BTreeSet<String>,
 }
 
 /// Version of the [`Plan`] JSON shape (`v`).
@@ -113,10 +117,11 @@ pub fn compile_plan(
         .enumerate()
         .map(|(index, step)| (step.id.as_str(), index))
         .collect();
+    let node_refs: Vec<BTreeSet<String>> = recipe.steps.iter().map(step_node_references).collect();
     let mut bound = apply_params(recipe, set)?;
     for (step_index, step) in bound.steps.iter_mut().enumerate() {
-        for referenced in step_node_references(step) {
-            if referenced == step.id {
+        for referenced in &node_refs[step_index] {
+            if referenced == &step.id {
                 continue;
             }
             if implicit
@@ -133,8 +138,8 @@ pub fn compile_plan(
                 )
                 .at_step(&step.id));
             }
-            if !implicit && !step.needs.iter().any(|need| need == &referenced) {
-                step.needs.push(referenced);
+            if !implicit && !step.needs.iter().any(|need| need == referenced) {
+                step.needs.push(referenced.clone());
             }
         }
     }
@@ -259,6 +264,7 @@ pub fn compile_plan(
             effects: step_effects,
             schema: schema_name,
             idempotent,
+            node_refs: node_refs[i].clone(),
         });
     }
     let requires_yes = effects.contains(&Effect::Exit);
@@ -622,6 +628,40 @@ mod tests {
         assert_eq!(plan.steps[0].needs, Vec::<String>::new());
         assert_eq!(plan.steps[1].needs, vec!["s1"]);
         assert_eq!(plan.waves.len(), 2);
+    }
+
+    #[test]
+    fn step_node_references_come_only_from_the_unbound_recipe() {
+        let recipe = crate::recipe::Recipe::from_json(
+            r#"{
+              "name":"refs",
+              "params":["target"],
+              "steps":[
+                {"id":"use","op":"click","target":"$target"},
+                {"id":"find","op":"scroll_until","target":"list","until":"row","dy":1}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let set = BTreeMap::from([("target".to_string(), "$find.node".to_string())]);
+        let plan = compile_plan(&recipe, &set, &todo_registry()).unwrap();
+        let use_step = plan.steps.iter().find(|step| step.id == "use").unwrap();
+        assert!(use_step.node_refs.is_empty());
+        assert!(!use_step.needs.iter().any(|need| need == "find"));
+
+        let escaped = crate::recipe::Recipe::from_json(
+            r#"{
+              "name":"escaped",
+              "steps":[
+                {"id":"use","op":"click","target":"$$find.node"},
+                {"id":"find","op":"scroll_until","target":"list","until":"row","dy":1}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let plan = compile_plan(&escaped, &BTreeMap::new(), &todo_registry()).unwrap();
+        let use_step = plan.steps.iter().find(|step| step.id == "use").unwrap();
+        assert!(use_step.node_refs.is_empty());
     }
 
     #[test]

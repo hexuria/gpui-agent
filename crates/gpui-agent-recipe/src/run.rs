@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -230,7 +230,7 @@ pub fn run_plan(
         if wave_can_pipeline(&wave_steps, screenshots) {
             let mut effective_ops = Vec::with_capacity(wave_steps.len());
             for step in &wave_steps {
-                match substitute_step_nodes(&step.op, &result_nodes) {
+                match substitute_step_nodes(&step.op, &result_nodes, &step.node_refs) {
                     Ok(op) => effective_ops.push(op),
                     Err(failure) => {
                         receipt.ok = false;
@@ -322,22 +322,23 @@ pub fn run_plan(
             let step_started = Instant::now();
             shot_index += 1;
             let mut effective_step = step.clone();
-            effective_step.op = match substitute_step_nodes(&step.op, &result_nodes) {
-                Ok(op) => op,
-                Err(failure) => {
-                    receipt.ok = false;
-                    receipt.elapsed_ms =
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    return Err(RunError::Step {
-                        id: step.id.clone(),
-                        error: failure.error,
-                        error_code: failure.error_code,
-                        receipt: Box::new(receipt),
-                    });
-                }
-            };
+            effective_step.op =
+                match substitute_step_nodes(&step.op, &result_nodes, &step.node_refs) {
+                    Ok(op) => op,
+                    Err(failure) => {
+                        receipt.ok = false;
+                        receipt.elapsed_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        return Err(RunError::Step {
+                            id: step.id.clone(),
+                            error: failure.error,
+                            error_code: failure.error_code,
+                            receipt: Box::new(receipt),
+                        });
+                    }
+                };
             if let Some(until) = &mut effective_step.until {
-                *until = substitute_step_nodes_in_until(until, &result_nodes);
+                *until = substitute_step_nodes_in_until(until, &result_nodes, &step.node_refs);
             }
             match send_step(client, &effective_step) {
                 Ok(resp) => {
@@ -718,26 +719,31 @@ fn scroll_until_step(
     clippy::items_after_statements,
     reason = "the JSON walk is local to substitution"
 )]
-fn substitute_step_nodes(op: &Op, nodes: &BTreeMap<String, String>) -> Result<Op, CallFailure> {
-    if nodes.is_empty() {
+fn substitute_step_nodes(
+    op: &Op,
+    nodes: &BTreeMap<String, String>,
+    allowed: &BTreeSet<String>,
+) -> Result<Op, CallFailure> {
+    if nodes.is_empty() || allowed.is_empty() {
         return Ok(op.clone());
     }
-    fn walk(value: &mut serde_json::Value, nodes: &BTreeMap<String, String>) {
+    fn walk(
+        value: &mut serde_json::Value,
+        nodes: &BTreeMap<String, String>,
+        allowed: &BTreeSet<String>,
+    ) {
         match value {
             serde_json::Value::String(text) => {
-                for (step, node) in nodes {
-                    *text = text.replace(&format!("${step}.node"), node);
-                    *text = text.replace(&format!("${{{step}}}.node"), node);
-                }
+                *text = substitute_step_node_refs_in_text(text, nodes, allowed, false);
             }
             serde_json::Value::Array(items) => {
                 for item in items {
-                    walk(item, nodes);
+                    walk(item, nodes, allowed);
                 }
             }
             serde_json::Value::Object(map) => {
                 for item in map.values_mut() {
-                    walk(item, nodes);
+                    walk(item, nodes, allowed);
                 }
             }
             _ => {}
@@ -746,7 +752,7 @@ fn substitute_step_nodes(op: &Op, nodes: &BTreeMap<String, String>) -> Result<Op
     let mut value = serde_json::to_value(op).map_err(|error| {
         CallFailure::from_message(format!("step op does not serialize: {error}"))
     })?;
-    walk(&mut value, nodes);
+    walk(&mut value, nodes, allowed);
     serde_json::from_value(value).map_err(|error| {
         CallFailure::from_message(format!("step result reference broke the op: {error}"))
     })
@@ -766,12 +772,75 @@ fn regex_escape_literal(input: &str) -> String {
     out
 }
 
-fn substitute_step_nodes_in_until(input: &str, nodes: &BTreeMap<String, String>) -> String {
-    let mut out = input.to_string();
-    for (step, node) in nodes {
-        let escaped = regex_escape_literal(node);
-        out = out.replace(&format!("${step}.node"), &escaped);
-        out = out.replace(&format!("${{{step}}}.node"), &escaped);
+fn substitute_step_nodes_in_until(
+    input: &str,
+    nodes: &BTreeMap<String, String>,
+    allowed: &BTreeSet<String>,
+) -> String {
+    substitute_step_node_refs_in_text(input, nodes, allowed, true)
+}
+
+fn substitute_step_node_refs_in_text(
+    input: &str,
+    nodes: &BTreeMap<String, String>,
+    allowed: &BTreeSet<String>,
+    regex_escape: bool,
+) -> String {
+    if !input.as_bytes().contains(&b'$') {
+        return input.to_string();
+    }
+    let replacements: Vec<_> = nodes
+        .iter()
+        .filter(|(step, _)| allowed.contains(*step))
+        .map(|(step, node)| {
+            (
+                format!("${step}.node"),
+                format!("${{{step}}}.node"),
+                if regex_escape {
+                    regex_escape_literal(node)
+                } else {
+                    node.clone()
+                },
+            )
+        })
+        .collect();
+    if replacements.is_empty() {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut matched = false;
+        if bytes[i] == b'$' {
+            for (plain, braced, replacement) in &replacements {
+                for form in [plain, braced] {
+                    let end = i + form.len();
+                    if input[i..].starts_with(form.as_str())
+                        && !bytes
+                            .get(end)
+                            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                    {
+                        out.push_str(replacement);
+                        i = end;
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    break;
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        let ch = input[i..]
+            .chars()
+            .next()
+            .expect("byte index is a char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -1202,6 +1271,7 @@ mod tests {
             effects: vec![Effect::Read],
             schema: Some("hello".into()),
             idempotent: true,
+            node_refs: BTreeSet::new(),
         }
     }
 
@@ -1241,6 +1311,7 @@ mod tests {
             effects: vec![Effect::Write],
             schema: Some("click".into()),
             idempotent: false,
+            node_refs: BTreeSet::new(),
         }
     }
 
@@ -1398,6 +1469,43 @@ mod tests {
     }
 
     #[test]
+    fn step_node_substitution_is_filtered_exact_and_escape_safe() {
+        let nodes = BTreeMap::from([("find".to_string(), "row-42".to_string())]);
+        let empty = BTreeSet::new();
+        let op = Op::click("$find.node");
+        let substituted = substitute_step_nodes(&op, &nodes, &empty).unwrap();
+        let Op::Click { target, .. } = substituted else {
+            panic!("click");
+        };
+        assert_eq!(
+            target, "$find.node",
+            "escaped or injected text stays literal"
+        );
+
+        let allowed = BTreeSet::from(["find".to_string()]);
+        let op = Op::click("${find}.node");
+        let substituted = substitute_step_nodes(&op, &nodes, &allowed).unwrap();
+        let Op::Click { target, .. } = substituted else {
+            panic!("click");
+        };
+        assert_eq!(target, "row-42");
+
+        let op = Op::click("$find.node2");
+        let substituted = substitute_step_nodes(&op, &nodes, &allowed).unwrap();
+        let Op::Click { target, .. } = substituted else {
+            panic!("click");
+        };
+        assert_eq!(
+            target, "$find.node2",
+            "an identifier suffix is not a reference"
+        );
+        assert_eq!(
+            substitute_step_nodes_in_until("$find.node", &nodes, &allowed),
+            "row-42"
+        );
+    }
+
+    #[test]
     fn pipeline_only_wide_read_waves_without_screenshots() {
         let a = read_step("a");
         let b = read_step("b");
@@ -1413,6 +1521,7 @@ mod tests {
             effects: Vec::new(),
             schema: None,
             idempotent: false,
+            node_refs: BTreeSet::new(),
         };
         let capture = ScreenshotCapture {
             dir: PathBuf::from("/tmp"),
