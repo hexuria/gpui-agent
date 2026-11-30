@@ -288,7 +288,12 @@ impl InvokeSpec {
     /// successful reply always carries `invokes` — an absent or `null`
     /// one is a malformed reply, not an empty table, and reading it as
     /// empty would mask the host bug behind the schema-file fallback.
-    /// (A present empty array still parses as empty: the host said so.)
+    /// A present empty array still parses as empty: a foreign host may
+    /// represent an empty but successful table as `{"invokes": []}`, and
+    /// that is a permitted representation — downstream it merges as no
+    /// rows, the schema-file fallback, exactly like a host without a
+    /// table (an empty table is unchecked at the gate, so the files are
+    /// the only schema source there is).
     ///
     /// # Errors
     ///

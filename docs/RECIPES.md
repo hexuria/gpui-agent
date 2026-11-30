@@ -373,8 +373,24 @@ was always a hand-written copy of what the app answers, and the app is
 the authority. The live row replaces the file row whole — including
 dropping file-only extras the table does not carry (`keywords`,
 `result` hints) — so a stale file can never quietly override the app.
-File rows the table does not name are untouched: a file can extend
-coverage, never contradict it. Collisions and malformed rows are errors
+And the authority is the whole table, not just the rows it names: the
+host's pre-dispatch gate refuses every invoke its table does not
+declare, so a file-only invoke row describes a call the connected host
+would reject — validating it would approve a recipe that cannot run.
+**File rows of kind `invoke` the table does not name are pruned** when a
+non-empty table merges. Pruning rather than hard-failing is deliberate:
+a broad multi-app schema file must not become an error just because the
+connected host is one of the apps it describes. The cost is the mirror
+image — a merged registry is bound to the one host whose table it read,
+so a recipe aimed at a *different* app no longer validates against it;
+validate those offline, or one host at a time. Rows that are not
+invokes are never the table's business and survive untouched: stable-id
+schemas (`todo-input`) and the protocol ops. Two shapes keep the files
+authoritative exactly as before: an **empty** table — a host built
+before the op existed, one that declares nothing, or a foreign host's
+successful `{"invokes": []}`, a permitted empty-table representation —
+merges nothing and prunes nothing; and offline validation never merges
+at all. Collisions and malformed rows are errors
 instead (`recipe_invalid_schema`): the table repeating a name; a row
 naming any protocol `op` tag — `click`, `press`, `scroll`, `keybinding.list`,
 registered in the schema registry or not, because invoke and protocol

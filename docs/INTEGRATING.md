@@ -178,8 +178,10 @@ Four things read that one declaration:
 4. **Live recipe validation.** `recipe validate` / `plan` / `resolve`
    with a target, `recipe run` always, and every MCP recipe tool merge
    the table into the schema registry before validating — live rows
-   replace same-name file rows wholesale, file-only rows survive, and a
-   row colliding with a protocol op or stable id is a hard error.
+   replace same-name file rows wholesale, file-only *invoke* rows are
+   pruned (the gate you publish would reject them, so they must not
+   validate), stable-id and protocol rows survive, and a row colliding
+   with a protocol op or stable id is a hard error.
    Details: [RECIPES.md](RECIPES.md#invoke-and-app-schemas).
 
 **Compatibility.** The default `invokes()` is empty, and an empty table

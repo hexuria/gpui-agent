@@ -23,7 +23,7 @@
       "verified": true,
       "required": ["id"],
       "args": {
-        "id": { "type": "number", "required": true }
+        "id": { "type": "integer", "required": true }
       },
       "result": { "id": "u64", "title": "string", "done": "bool" },
       "keywords": ["toggle", "check", "complete", "todo"]
@@ -37,7 +37,7 @@
       "verified": true,
       "required": ["id"],
       "args": {
-        "id": { "type": "number", "required": true }
+        "id": { "type": "integer", "required": true }
       },
       "result": { "id": "u64", "title": "string", "done": "bool" },
       "keywords": ["delete", "remove", "todo"]

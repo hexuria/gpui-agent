@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased
+
+The wire is additive — a pre-feature client never sends the `invokes` op, a pre-feature host refuses
+it with `unsupported_op`, and invoke calls to a host without a table pass to `dispatch` unchecked,
+exactly as before. The Rust API is breaking because `Op` stays exhaustive (the documented convention)
+while gaining `Op::Invokes`: a downstream `match` without a wildcard arm gains a variant to handle.
+The release also adds public invoke types rather than changing existing ones: `gpui_agent::invoke`'s
+`InvokeSpec`, `InvokeArg`, `InvokeArgType`, `InvokeEffect`, `check_invoke_args` and
+`invoke_table_json`, the `AgentHost::invokes` trait method (defaulted — no implementor breakage),
+`AgentClient::invoke_table`, `INVOKES_FEATURE`, and `gpui_agent_recipe`'s `merge_live_invokes`,
+`Registry::merge_live_table`, `registry_from_invoke_table`, `op_schema_from_invoke` and
+`schema_file_json_from_invoke_table`.
+
+- **Host-declared invoke tables.** A host declares each invoke once — name, description, effects,
+  argument specs — in `AgentHost::invokes`, and everything reads the one table: the read-only
+  `invokes` op serves it (`AgentClient::invoke_table` parses it), the shared dispatch runs
+  `check_invoke_args` against it before `dispatch` sees a call (an unknown name, a missing required
+  argument, an undeclared name, or a mistyped value is refused centrally), and
+  `schema_file_json_from_invoke_table` exports the `{"schemas":[…]}` file `--schema` reads. A host
+  with an empty table is indistinguishable from a pre-feature host: the op is refused with
+  `unsupported_op` and invoke calls pass unchecked. A foreign host's successful `{"invokes": []}` is
+  a permitted empty-table representation and merges as no rows. Table rows naming a protocol op or
+  repeating an argument name are refused everywhere (merge, conversion, export), as are rows
+  colliding with a registered non-invoke schema of the same name.
+- **Live recipe validation.** `recipe validate` / `plan` / `resolve` with a target, `recipe run`
+  always, and every MCP recipe tool read the host's table before validating. The merge is closed:
+  live rows replace same-name file rows wholesale, and file-only invoke rows are pruned — validation
+  can no longer approve invokes the connected host's gate would reject. Non-invoke rows (stable ids,
+  protocol ops) are untouched, and a host without a table leaves validation exactly the files'. A
+  table that cannot be read is `recipe_live_schema`, never a silent file fallback.
+- **`integer` todo ids.** `todo.toggle` / `todo.delete` declare their `id` argument as `integer`
+  (was `number`) in the demo table, the built-in todo registry, and `examples/schemas/todo.json`;
+  fractional ids now fail validation and the pre-dispatch gate instead of the handler's `u64`
+  narrowing.
+
 ## 0.5.0
 
 The recipe wire is unchanged for recipes that use neither `within` nor the new recipe features: they

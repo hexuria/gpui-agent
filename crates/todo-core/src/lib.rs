@@ -377,8 +377,9 @@ impl TodoStore {
     /// The single declaration everything else reads: `AgentHost::invokes`
     /// serves it, the `invoke` handler checks arguments against it before
     /// dispatching, and the recipe layer exports it as the schema file.
-    /// The `id` arguments are `number` because that is what the committed
-    /// schema file declares; the handlers still narrow to `u64`.
+    /// The `id` arguments are `integer` — a fractional id is nonsense the
+    /// pre-dispatch gate can refuse, so it does; the handlers still narrow
+    /// to `u64` (a negative integer is well-typed, just not an id).
     pub fn invoke_table() -> Vec<InvokeSpec> {
         vec![
             InvokeSpec::new("todo.add", "Create a todo item from a title.")
@@ -386,10 +387,10 @@ impl TodoStore {
                 .with_arg(InvokeArg::required("title", InvokeArgType::String)),
             InvokeSpec::new("todo.toggle", "Toggle a todo item's done state.")
                 .with_effects(vec![InvokeEffect::Write])
-                .with_arg(InvokeArg::required("id", InvokeArgType::Number)),
+                .with_arg(InvokeArg::required("id", InvokeArgType::Integer)),
             InvokeSpec::new("todo.delete", "Delete a todo item.")
                 .with_effects(vec![InvokeEffect::Write])
-                .with_arg(InvokeArg::required("id", InvokeArgType::Number)),
+                .with_arg(InvokeArg::required("id", InvokeArgType::Integer)),
             InvokeSpec::new("todo.list", "List todo items.")
                 .with_effects(vec![InvokeEffect::Read])
                 .idempotent(),
@@ -1916,7 +1917,7 @@ mod invoke_table_tests {
             assert_eq!(spec.effects, vec![InvokeEffect::Write], "{name}");
             assert_eq!(
                 spec.args,
-                vec![InvokeArg::required("id", InvokeArgType::Number)],
+                vec![InvokeArg::required("id", InvokeArgType::Integer)],
                 "{name}"
             );
         }
@@ -2025,6 +2026,38 @@ mod invoke_table_tests {
     }
 
     #[test]
+    fn fractional_ids_are_refused_before_the_handler() {
+        // `id` is `integer` in the table: a fractional id never reaches
+        // the handler's `as_u64` narrowing — the names-and-types gate
+        // refuses it first, on the wire and direct alike.
+        let mut store = TodoStore::default();
+        store
+            .dispatch(&invoke("todo.add", serde_json::json!({"title": "x"})))
+            .expect("add");
+        let rev = store.rev;
+        for name in ["todo.toggle", "todo.delete"] {
+            for id in [serde_json::json!(1.5), serde_json::json!(1.0)] {
+                let err = store
+                    .dispatch(&invoke(name, serde_json::json!({"id": id})))
+                    .unwrap_err();
+                assert_eq!(
+                    err,
+                    format!("invoke `{name}` arg `id` must be integer, got {id}")
+                );
+                let resp = handle_request(
+                    &mut store,
+                    Request::new("f", invoke(name, serde_json::json!({"id": id}))),
+                    None,
+                    None,
+                );
+                assert!(!resp.ok, "{resp:?}");
+                assert_eq!(resp.error.as_deref(), Some(err.as_str()));
+            }
+        }
+        assert_eq!(store.rev, rev, "a refused invoke must not mutate");
+    }
+
+    #[test]
     fn undeclared_args_are_refused_instead_of_silently_ignored() {
         let mut store = TodoStore::default();
         let err = store
@@ -2089,10 +2122,13 @@ mod invoke_table_tests {
     #[test]
     fn value_errors_stay_the_handlers_own() {
         // The table checks names and types; `u64` narrowing and enum values
-        // stay with the handler, byte-for-byte.
+        // stay with the handler, byte-for-byte. A negative id is a valid
+        // `integer`, so it passes the gate and the handler's own narrowing
+        // refuses it — unlike a fractional one, which the gate now types
+        // away (see `fractional_ids_are_refused_before_the_handler`).
         let mut store = TodoStore::default();
         let err = store
-            .dispatch(&invoke("todo.toggle", serde_json::json!({"id": 1.5})))
+            .dispatch(&invoke("todo.toggle", serde_json::json!({"id": -1})))
             .unwrap_err();
         assert_eq!(err, "expected args.id");
         let err = store

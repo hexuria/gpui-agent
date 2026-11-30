@@ -46,16 +46,43 @@ impl Registry {
         Ok(())
     }
 
-    /// Merge a host's **live** invoke table into self; the live row wins.
+    /// Merge a host's **live** invoke table into self; a non-empty table
+    /// is the closed set of invokes the connected host answers.
     ///
     /// Unlike [`merge`](Self::merge) — where two files naming one schema
     /// is an error, because neither knows the other — a file schema and
     /// the live host table naming one invoke is *not* a conflict: the
     /// file was always a hand-written copy of what the app answers, and
     /// the app is the authority. So a same-name `Invoke` entry is
-    /// replaced, never merged around, and file rows the table does not
-    /// name are untouched. A stale file can extend the table's coverage
-    /// but never contradict it.
+    /// replaced, never merged around.
+    ///
+    /// **Closed table.** The authority is the whole table, not just the
+    /// rows it names: the host's shared dispatch refuses every invoke
+    /// its table does not declare, so a file-only `Invoke` row describes
+    /// a call the connected host would reject at the gate — validating
+    /// it online would approve a recipe that cannot run. File rows of
+    /// kind `Invoke` the table does not name are therefore **pruned**,
+    /// not kept. Pruning rather than hard-failing is deliberate: a broad
+    /// multi-app schema file must not become an error just because the
+    /// connected host is one of the apps it describes. The cost is the
+    /// mirror image — a merged registry is bound to the one host whose
+    /// table it read and can no longer validate invokes aimed at another
+    /// app. Validate those offline, or build a fresh registry per host.
+    /// Non-invoke rows are not the table's business and survive
+    /// untouched: `Id` schemas (`todo-input`) still resolve as click
+    /// targets, and protocol rows are the registry's own.
+    ///
+    /// Two shapes keep the files authoritative, exactly as before tables
+    /// existed:
+    ///
+    /// - an **empty** table merges nothing and prunes nothing. A host
+    ///   with an empty table is unchecked at the gate (the legacy
+    ///   shape), so the files are the only schema source there is; that
+    ///   is also why a foreign host's successful `{"invokes": []}` — a
+    ///   permitted representation of an empty table — merges as no rows
+    ///   rather than pruning every invoke the files declare;
+    /// - never merging at all (offline validation) leaves the registry
+    ///   exactly the files'.
     ///
     /// Some collisions stay errors, because replacing there would corrupt
     /// something that is not the same invoke at all:
@@ -72,8 +99,8 @@ impl Registry {
     ///   naming bug — invokes belong in an app-prefixed namespace
     ///   (`todo.add`), and the error says so.
     ///
-    /// The merge is all-or-nothing: a rejected table changes nothing.
-    /// Returns the number of rows merged.
+    /// The merge is all-or-nothing: a rejected table changes nothing,
+    /// prunes nothing. Returns the number of rows merged.
     ///
     /// # Errors
     /// [`RecipeErrorCode::InvalidSchema`] naming the duplicate or the
@@ -117,6 +144,17 @@ impl Registry {
             // Validated above; `insert` replacing the same-name Invoke
             // row *is* the live-wins rule.
             self.insert(schema)?;
+        }
+        if count > 0 {
+            // Closed table: every Invoke row the live table does not
+            // name describes a call the host's gate would reject, so it
+            // must not validate online. An empty table prunes nothing —
+            // the file fallback is its documented meaning.
+            let live: std::collections::BTreeSet<&str> =
+                table.iter().map(|spec| spec.name.as_str()).collect();
+            self.schemas.retain(|name, schema| {
+                !matches!(schema.kind, SchemaKind::Invoke) || live.contains(name.as_str())
+            });
         }
         Ok(count)
     }
@@ -352,7 +390,7 @@ fn todo_app_registry() -> Registry {
     .expect("built-in schema is valid");
 
     let mut id_args = BTreeMap::new();
-    id_args.insert("id".into(), arg("number", true));
+    id_args.insert("id".into(), arg("integer", true));
     reg.insert(OpSchema {
         name: "todo.toggle".into(),
         kind: SchemaKind::Invoke,
@@ -635,11 +673,15 @@ pub fn registry_from_invoke_table(table: &[InvokeSpec]) -> Result<Registry, Reci
 ///
 /// This is the one composition the CLI and the MCP server both use, so
 /// the fallback contract lives in exactly one place: a host without a
-/// table (old, or declaring none) yields an empty merge and validation
-/// is the files', exactly as before; a host with a table is
-/// authoritative for every invoke it names. The fetch failing — the
-/// host unreachable, auth refused, the reply malformed — is
-/// [`RecipeErrorCode::LiveSchema`], not a silent file fallback: the
+/// table (old, or declaring none — including a foreign host's successful
+/// `{"invokes": []}`, a permitted empty-table representation) yields an
+/// empty merge and validation is the files', exactly as before; a host
+/// with a table is authoritative for the whole invoke namespace — every
+/// row it names replaces the file's, and file-only `Invoke` rows are
+/// pruned so validation cannot approve invokes the connected host's
+/// gate would reject (see [`Registry::merge_live_table`]). The fetch
+/// failing — the host unreachable, auth refused, the reply malformed —
+/// is [`RecipeErrorCode::LiveSchema`], not a silent file fallback: the
 /// caller asked for the live truth and a stale file must not stand in
 /// for it.
 ///
@@ -812,6 +854,38 @@ mod tests {
         assert!(reg.get("todo-input").is_some());
     }
 
+    #[test]
+    fn fractional_ids_fail_invoke_validation() {
+        // `todo.toggle` / `todo.delete` take an `integer` id — the items
+        // are u64-keyed, so a fractional id is nonsense validation can
+        // refuse before anything is dispatched.
+        for id in ["1.5", "1.0"] {
+            let recipe = crate::recipe::parse_recipe_source(
+                &format!(
+                    r#"{{"name": "x", "steps": [{{"id": "a", "op": "invoke", "name": "todo.toggle", "args": {{"id": {id}}}}}]}}"#
+                ),
+                "x",
+                true,
+            )
+            .unwrap();
+            let err = crate::recipe::validate_recipe(&recipe, &todo_registry())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("must be integer"), "{id}: {err}");
+        }
+        // …while a whole id still validates.
+        let recipe = crate::recipe::parse_recipe_source(
+            r#"{
+                "name": "x",
+                "steps": [{"id": "a", "op": "invoke", "name": "todo.toggle", "args": {"id": 1}}]
+            }"#,
+            "x",
+            true,
+        )
+        .unwrap();
+        crate::recipe::validate_recipe(&recipe, &todo_registry()).expect("integer ids validate");
+    }
+
     /// A hand-written file row for `todo.add` gone stale: the app renamed
     /// its argument to `title` and the file still says `titl`. The live
     /// table must replace it, not merge around it.
@@ -832,7 +906,9 @@ mod tests {
             keywords: vec!["stale".into()],
         })
         .expect("stale file row is itself valid");
-        // An invoke the live table does not know: the file's own coverage.
+        // An invoke the live table does not know: the file's own coverage,
+        // pruned by a non-empty live merge because the host's gate would
+        // reject it.
         reg.insert(OpSchema {
             name: "todo.legacy".into(),
             kind: SchemaKind::Invoke,
@@ -846,11 +922,25 @@ mod tests {
             keywords: vec![],
         })
         .expect("file-only row is valid");
+        // A stable-id row: never the table's business, always survives.
+        reg.insert(OpSchema {
+            name: "todo-input".into(),
+            kind: SchemaKind::Id,
+            description: "Draft text field for a new todo.".into(),
+            effects: vec![Effect::Write],
+            idempotent: false,
+            verified: true,
+            required: vec![],
+            args: None,
+            result: None,
+            keywords: vec!["input".into()],
+        })
+        .expect("id row is valid");
         reg
     }
 
     #[test]
-    fn merge_live_table_replaces_stale_file_rows_keeps_unrelated_ones() {
+    fn merge_live_table_replaces_stale_file_rows_and_prunes_file_only_invokes() {
         let mut reg = stale_file_registry();
         let merged = reg.merge_live_table(&sample_table()).expect("merge");
         assert_eq!(merged, 2);
@@ -888,17 +978,91 @@ mod tests {
             .to_string();
         assert!(err.contains("missing required arg `title`"), "{err}");
 
-        // File rows the table does not name survive untouched — a file can
-        // extend coverage the running host does not confirm yet.
-        assert_eq!(
-            reg.get("todo.legacy")
-                .expect("file-only row survives")
-                .description,
-            "only in the file"
+        // Closed table: the file-only invoke the live table does not name
+        // is pruned — the host's gate would reject it, so it must not
+        // validate online. Non-invoke rows are not the table's business:
+        // the id row and the protocol rows survive untouched.
+        assert!(
+            reg.get("todo.legacy").is_none(),
+            "a file-only invoke is pruned by the closed live table"
         );
-        // Protocol rows are untouched too.
+        assert_eq!(
+            reg.get("todo-input").expect("id rows survive").kind,
+            SchemaKind::Id
+        );
         assert!(reg.get("click").is_some());
         assert!(reg.get("invokes").is_some());
+        // After the merge the registry's invoke rows are exactly the
+        // table's — no more, no less.
+        let invokes: Vec<&str> = reg
+            .iter()
+            .filter(|schema| matches!(schema.kind, SchemaKind::Invoke))
+            .map(|schema| schema.name.as_str())
+            .collect();
+        assert_eq!(invokes, ["todo.add", "todo.list"]);
+    }
+
+    #[test]
+    fn pruned_file_only_invokes_no_longer_validate_online_but_ids_still_work() {
+        let legacy_recipe = crate::recipe::parse_recipe_source(
+            r#"{
+                "name": "x",
+                "steps": [{"id": "a", "op": "invoke", "name": "todo.legacy"}]
+            }"#,
+            "x",
+            true,
+        )
+        .unwrap();
+
+        // Offline the file rules: the file-only invoke validates.
+        let offline = stale_file_registry();
+        crate::recipe::validate_recipe(&legacy_recipe, &offline)
+            .expect("offline, the file-only invoke is the file's own coverage");
+
+        // Online the host's table is the closed set: the same recipe now
+        // fails exactly like a name the host never answered, because the
+        // gate would reject it the same way.
+        let mut online = stale_file_registry();
+        online.merge_live_table(&sample_table()).expect("merge");
+        let err = crate::recipe::validate_recipe(&legacy_recipe, &online)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown invoke"), "{err}");
+        assert!(err.contains("todo.legacy"), "{err}");
+
+        // The id rows the file carries still work — they are click
+        // targets, never the invoke table's business, so pruning never
+        // touches them: same row, same kind, still resolvable by name.
+        let id = online.get("todo-input").expect("id rows survive");
+        assert_eq!(id.kind, SchemaKind::Id);
+        assert_eq!(id.description, "Draft text field for a new todo.");
+    }
+
+    #[test]
+    fn merge_live_table_prunes_a_multi_app_file_without_hard_failing() {
+        // A broad schema file describing a second app must not become an
+        // error because the connected host is not that app: the other
+        // app's invoke rows are pruned, the merge itself succeeds.
+        let mut reg = stale_file_registry();
+        reg.insert(OpSchema {
+            name: "other-app.act".into(),
+            kind: SchemaKind::Invoke,
+            description: "an invoke of a different app".into(),
+            effects: vec![Effect::Write],
+            idempotent: false,
+            verified: false,
+            required: vec![],
+            args: Some(BTreeMap::new()),
+            result: None,
+            keywords: vec![],
+        })
+        .expect("multi-app file row is valid");
+        let merged = reg.merge_live_table(&sample_table()).expect("merge");
+        assert_eq!(merged, 2);
+        assert!(
+            reg.get("other-app.act").is_none(),
+            "the other app's rows are pruned, not an error"
+        );
     }
 
     #[test]
@@ -1032,12 +1196,43 @@ mod tests {
     #[test]
     fn merge_live_table_empty_is_a_no_op() {
         // The file-fallback path: a host without a table merges nothing
-        // and nothing changes — validation is exactly the file's.
+        // and nothing changes — validation is exactly the file's. In
+        // particular the file-only invokes are NOT pruned: an empty table
+        // is unchecked at the host's gate, so the files stay the only
+        // schema source there is.
         let mut reg = todo_registry();
         let before: Vec<String> = reg.iter().map(|schema| schema.name.clone()).collect();
         assert_eq!(reg.merge_live_table(&[]).expect("empty merges"), 0);
         let after: Vec<String> = reg.iter().map(|schema| schema.name.clone()).collect();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn a_successful_empty_invokes_array_merges_as_no_rows() {
+        // A foreign host may answer the `invokes` op successfully with
+        // `{"invokes": []}` — a permitted representation of an empty
+        // table. It merges exactly like the empty table it parses to: no
+        // rows, no pruning, the files rule. (A conforming gpui-agent host
+        // with nothing to declare refuses the op instead; both read as
+        // the same fallback.)
+        let parsed = InvokeSpec::table_from(Some(&json!({"invokes": []}))).expect("parses empty");
+        assert_eq!(parsed, vec![]);
+        let mut reg = todo_registry();
+        let before: Vec<String> = reg.iter().map(|schema| schema.name.clone()).collect();
+        assert_eq!(reg.merge_live_table(&parsed).expect("empty merges"), 0);
+        let after: Vec<String> = reg.iter().map(|schema| schema.name.clone()).collect();
+        assert_eq!(before, after, "an empty foreign table prunes nothing");
+        // …and a file-only invoke still validates, exactly as offline.
+        let recipe = crate::recipe::parse_recipe_source(
+            r#"{
+                "name": "x",
+                "steps": [{"id": "a", "op": "invoke", "name": "todo.add", "args": {"title": "x"}}]
+            }"#,
+            "x",
+            true,
+        )
+        .unwrap();
+        crate::recipe::validate_recipe(&recipe, &reg).expect("the files still rule");
     }
 
     #[test]

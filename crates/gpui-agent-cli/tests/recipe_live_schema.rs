@@ -423,12 +423,14 @@ fn a_stale_file_row_does_not_override_the_live_host() {
 }
 
 #[test]
-fn file_only_invokes_survive_the_merge() {
+fn file_only_invokes_are_pruned_online_and_survive_offline() {
     let runtime = RuntimeRoot::new();
     let live = Probe::spawn(None);
 
-    // `todo.legacy` is in no live table; the file is the only source and
-    // unrelated rows are not the merge's business.
+    // `todo.legacy` is in no live table: the connected host's gate would
+    // reject it, so validating it online would approve a recipe that
+    // cannot run. The non-empty live table is the closed set of invokes
+    // and the file-only row is pruned out of validation.
     let schema = write_file(
         runtime.path(),
         "legacy.json",
@@ -450,22 +452,39 @@ fn file_only_invokes_survive_the_merge() {
             ]
         }"#,
     );
-    let output = cli(
+    let recipe = recipe.to_str().expect("utf-8 path").to_string();
+    let schema = schema.to_str().expect("utf-8 path").to_string();
+
+    // Offline the file is the only source there is: the recipe validates.
+    let offline = cli(
+        &runtime,
+        &["recipe", "validate", &recipe, "--schema", &schema],
+    );
+    assert!(
+        offline.status.success(),
+        "offline, the file-only invoke is the file's own coverage: {}",
+        stderr(&offline)
+    );
+
+    // Online the same recipe fails exactly like a name the host never
+    // answered — which is what the gate would say at run time.
+    let online = cli(
         &runtime,
         &[
             "--addr",
             live.addr.as_str(),
             "recipe",
             "validate",
-            recipe.to_str().expect("utf-8 path"),
+            &recipe,
             "--schema",
-            schema.to_str().expect("utf-8 path"),
+            &schema,
         ],
     );
-    assert!(
-        output.status.success(),
-        "file-only rows must survive: {}",
-        stderr(&output)
+    assert_eq!(online.status.code(), Some(1), "{online:?}");
+    let envelope: Value = serde_json::from_str(&stdout(&online)).expect("envelope");
+    assert_eq!(
+        envelope["error_code"], "recipe_unknown_invoke",
+        "the pruned file-only invoke must not validate online: {envelope}"
     );
 }
 
