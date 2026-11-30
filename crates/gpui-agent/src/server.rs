@@ -36,8 +36,13 @@ pub fn default_addr() -> SocketAddr {
 fn publish_discovery_record(
     addr: SocketAddr,
     app: &str,
+    executable: Option<&str>,
 ) -> Option<crate::discovery::PublishedHost> {
-    match crate::discovery::publish_current(addr, app) {
+    let published = match executable {
+        Some(executable) => crate::discovery::publish_current_as(addr, app, executable),
+        None => crate::discovery::publish_current(addr, app),
+    };
+    match published {
         Ok(published) => Some(published),
         Err(error) => {
             log::warn!("could not publish AgentHost discovery record for {addr}: {error}");
@@ -77,6 +82,9 @@ pub struct AgentServer {
     /// The `app` its discovery record carries. `serve_host` asks the host's `hello()`; a mailbox
     /// has no host to ask, so it uses this, or the executable's name when unset.
     app: Option<String>,
+    /// Logical executable name the discovery record carries when the host is
+    /// embedded in another executable.
+    executable: Option<String>,
 }
 
 impl std::fmt::Debug for AgentServer {
@@ -119,6 +127,7 @@ impl AgentServer {
             shutdown: Arc::new(AtomicBool::new(false)),
             limits,
             app: None,
+            executable: None,
         })
     }
 
@@ -126,6 +135,16 @@ impl AgentServer {
     #[must_use]
     pub fn with_app(mut self, app: impl Into<String>) -> Self {
         self.app = Some(app.into());
+        self
+    }
+
+    /// Publish `executable` in the discovery record instead of this process's
+    /// executable basename. For a host embedded in another app, this lets
+    /// `--connect <embedding executable>` name the same logical target the
+    /// embedding app owns, without a second racing record write.
+    #[must_use]
+    pub fn with_executable(mut self, executable: impl Into<String>) -> Self {
+        self.executable = Some(executable.into());
         self
     }
 
@@ -153,11 +172,15 @@ impl AgentServer {
     pub fn serve_host<H: AgentHost + 'static>(self, host: Arc<Mutex<H>>) {
         let _published = match self.local_addr() {
             Ok(addr) => {
-                let app = host
+                let (app, hello_executable) = host
                     .lock()
-                    .map(|guard| guard.hello().app)
+                    .map(|guard| {
+                        let hello = guard.hello();
+                        (hello.app, hello.executable)
+                    })
                     .unwrap_or_default();
-                publish_discovery_record(addr, &app)
+                let executable = self.executable.clone().or(hello_executable);
+                publish_discovery_record(addr, &app, executable.as_deref())
             }
             Err(_) => None,
         };
@@ -207,7 +230,7 @@ impl AgentServer {
                     .app
                     .clone()
                     .unwrap_or_else(|| crate::discovery::detect_identity().executable);
-                publish_discovery_record(addr, &app)
+                publish_discovery_record(addr, &app, self.executable.as_deref())
             }
             Err(_) => None,
         };
@@ -986,6 +1009,16 @@ mod tests {
             "{err}"
         );
         assert!(!client.has_session());
+    }
+
+    #[test]
+    fn server_builder_accepts_a_logical_executable_override() {
+        let server = AgentServer::bind("127.0.0.1:0".parse().unwrap(), None)
+            .unwrap()
+            .with_app("embedded-app")
+            .with_executable("embedding-app");
+        assert_eq!(server.app.as_deref(), Some("embedded-app"));
+        assert_eq!(server.executable.as_deref(), Some("embedding-app"));
     }
 
     #[test]

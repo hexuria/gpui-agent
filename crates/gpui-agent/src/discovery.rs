@@ -486,22 +486,46 @@ fn read_bundle_id(plist: &Path) -> Option<String> {
     }
 }
 
+pub(crate) fn current_host_record(
+    addr: SocketAddr,
+    app: &str,
+    executable: Option<&str>,
+) -> HostRecord {
+    let ident = detect_identity();
+    HostRecord {
+        addr: addr.to_string(),
+        pid: std::process::id(),
+        app: app.to_string(),
+        executable: executable.unwrap_or(&ident.executable).to_string(),
+        bundle_id: ident.bundle_id,
+        connect_id: ident.connect_id,
+    }
+}
+
 /// Write the record for this process and return a guard that deletes it.
 ///
 /// # Errors
 ///
 /// The runtime directory or record file cannot be written.
 pub fn publish_current(addr: SocketAddr, app: &str) -> io::Result<PublishedHost> {
-    let ident = detect_identity();
-    let record = HostRecord {
-        addr: addr.to_string(),
-        pid: std::process::id(),
-        app: app.to_string(),
-        executable: ident.executable,
-        bundle_id: ident.bundle_id,
-        connect_id: ident.connect_id,
-    };
-    publish_record(&runtime_root(), &record)
+    publish_record(&runtime_root(), &current_host_record(addr, app, None))
+}
+
+/// [`publish_current`], with the executable name a host embedding another
+/// executable wants `--connect` to match.
+///
+/// # Errors
+///
+/// The runtime directory or record file cannot be written.
+pub fn publish_current_as(
+    addr: SocketAddr,
+    app: &str,
+    executable: &str,
+) -> io::Result<PublishedHost> {
+    publish_record(
+        &runtime_root(),
+        &current_host_record(addr, app, Some(executable)),
+    )
 }
 
 /// Write `record` under `root/hosts` and return a guard that deletes it.
@@ -1548,5 +1572,14 @@ mod tests {
             default_addr()
         );
         let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn current_host_record_honors_a_logical_executable_override() {
+        let addr = "127.0.0.1:17421".parse().unwrap();
+        let record = current_host_record(addr, "embedded-app", Some("embedding-app"));
+        assert_eq!(record.app, "embedded-app");
+        assert_eq!(record.executable, "embedding-app");
+        let default = current_host_record(addr, "embedded-app", None);
+        assert_eq!(default.executable, detect_identity().executable);
     }
 }
