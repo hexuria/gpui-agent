@@ -10,6 +10,7 @@ use thiserror::Error;
 
 use crate::plan::{Plan, PlannedStep};
 use crate::receipt::{RECEIPT_FORMAT_VERSION, Receipt, ScreenshotReceipt, StepReceipt};
+use crate::recipe::STEP_NODE_REF_MARKER;
 use crate::schema::Effect;
 
 /// Why a plan run stopped before completing.
@@ -604,10 +605,10 @@ fn snapshot_scan(
 }
 
 /// Settle time formerly used between a scroll request and its snapshot.
-#[deprecated(note = "scroll_until now polls for a revision or signature change")]
+#[deprecated(note = "scroll_until now polls for a visible subtree change")]
 pub const SCROLL_UNTIL_SETTLE_MS: u64 = 50;
-/// Longest quiet window spent waiting for one scroll's effect before deciding
-/// the scroll did not move the container.
+/// Longest quiet window spent waiting for one scroll's visible effect before
+/// deciding the scroll did not move the container.
 pub const SCROLL_UNTIL_EFFECT_TIMEOUT_MS: u64 = 250;
 /// Interval between effect polls after one scroll.
 pub const SCROLL_UNTIL_EFFECT_POLL_MS: u64 = 10;
@@ -761,8 +762,7 @@ fn scroll_until_step_with_budget(
             let scan = snapshot_scan(client, container_target, &pattern)
                 .map_err(|failure| scroll_failure(failure, until, scrolls_done))?;
             check_scroll_until_budget(started, until, scrolls_done, last_rev, budget_ms)?;
-            let effect_arrived =
-                scan.rev != last_rev || scan.signature != last_signature || scan.node.is_some();
+            let effect_arrived = scan.signature != last_signature || scan.node.is_some();
             if effect_arrived || Instant::now() >= effect_deadline {
                 break scan;
             }
@@ -802,18 +802,11 @@ fn scroll_until_step_with_budget(
     ))
 }
 
-#[expect(
-    clippy::items_after_statements,
-    reason = "the JSON walk is local to substitution"
-)]
 fn substitute_step_nodes(
     op: &Op,
     nodes: &BTreeMap<String, String>,
     allowed: &BTreeSet<String>,
 ) -> Result<Op, CallFailure> {
-    if nodes.is_empty() || allowed.is_empty() {
-        return Ok(op.clone());
-    }
     fn walk(
         value: &mut serde_json::Value,
         nodes: &BTreeMap<String, String>,
@@ -901,35 +894,38 @@ fn substitute_step_node_refs_in_text(
             )
         })
         .collect();
-    if replacements.is_empty() {
-        return input.to_string();
-    }
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {
-        let mut matched = false;
-        if bytes[i] == b'$' {
+        if input[i..].starts_with(STEP_NODE_REF_MARKER) {
+            let reference = i + STEP_NODE_REF_MARKER.len_utf8();
+            let mut substituted = false;
             for (plain, braced, replacement) in &replacements {
                 for form in [plain, braced] {
-                    let end = i + form.len();
-                    if input[i..].starts_with(form.as_str())
+                    let end = reference + form.len();
+                    if input[reference..].starts_with(form.as_str())
                         && !bytes
                             .get(end)
                             .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
                     {
                         out.push_str(replacement);
                         i = end;
-                        matched = true;
+                        substituted = true;
                         break;
                     }
                 }
-                if matched {
+                if substituted {
                     break;
                 }
             }
-        }
-        if matched {
+            if substituted {
+                continue;
+            }
+            // The marker is provenance, not data. Drop it and copy the
+            // literal dollar without letting this scan treat it as a reference.
+            out.push('$');
+            i = reference + 1;
             continue;
         }
         let ch = input[i..]
@@ -1694,7 +1690,7 @@ mod tests {
         );
 
         let allowed = BTreeSet::from(["find".to_string()]);
-        let op = Op::click("${find}.node");
+        let op = Op::click(format!("{STEP_NODE_REF_MARKER}${{find}}.node"));
         let substituted = substitute_step_nodes(&op, &nodes, &allowed).unwrap();
         let Op::Click { target, .. } = substituted else {
             panic!("click");
@@ -1711,9 +1707,34 @@ mod tests {
             "an identifier suffix is not a reference"
         );
         assert_eq!(
-            substitute_step_nodes_in_until("$find.node", &nodes, &allowed),
+            substitute_step_nodes_in_until(
+                &format!("{STEP_NODE_REF_MARKER}$find.node"),
+                &nodes,
+                &allowed
+            ),
             "row-42"
         );
+    }
+
+    #[test]
+    fn escaped_node_text_stays_literal_when_a_real_reference_is_bound() {
+        let recipe = crate::Recipe::from_json(
+            r#"{"name":"x","steps":[
+              {"id":"find","op":"scroll_until","target":"list","until":"row","dy":1},
+              {"id":"write","op":"type","target":"$find.node","text":"$$find.node"}
+            ]}"#,
+        )
+        .unwrap();
+        let plan = crate::compile_plan(&recipe, &BTreeMap::new(), &crate::todo_registry()).unwrap();
+        let step = plan.steps.iter().find(|step| step.id == "write").unwrap();
+        let nodes = BTreeMap::from([("find".to_string(), "row-42".to_string())]);
+        let allowed = BTreeSet::from(["find".to_string()]);
+        let substituted = substitute_step_nodes(&step.op, &nodes, &allowed).unwrap();
+        let Op::Type { target, text, .. } = substituted else {
+            panic!("type")
+        };
+        assert_eq!(target, "row-42");
+        assert_eq!(text, "$find.node");
     }
 
     #[test]

@@ -163,6 +163,8 @@ impl Serialize for RecipeStep {
     }
 }
 
+pub(crate) const STEP_NODE_REF_MARKER: char = '\u{e000}';
+
 fn exact_placeholder(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     if !input.starts_with('$') {
@@ -288,6 +290,7 @@ fn bind_numeric_params(
                 .map_err(|m| err(RecipeErrorCode::InvalidParamValue, m).at_step(&step.id))?;
         }
     }
+    step.numeric_params.clear();
     Ok(())
 }
 
@@ -1779,6 +1782,7 @@ fn substitute_string_in_place_escaping_values(
             if bytes[next..].starts_with(b".node")
                 && !node_suffix_continues_ident(bytes, next + ".node".len())
             {
+                out.push(STEP_NODE_REF_MARKER);
                 out.push('$');
                 out.push_str(name);
                 out.push_str(".node");
@@ -1835,6 +1839,7 @@ fn substitute_string(input: &str, set: &BTreeMap<String, String>) -> Result<Stri
             {
                 // Step results are bound by the runner, after that step has
                 // run; they are not recipe params.
+                out.push(STEP_NODE_REF_MARKER);
                 out.push('$');
                 out.push_str(name);
                 out.push_str(".node");
