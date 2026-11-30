@@ -295,7 +295,8 @@ both container and node, the node must intersect the container's bounds; when
 geometry is unavailable the host's `visible` flag is the fallback. Parameter
 values substituted into `until` are regex-escaped literals.
 
-If a match is already present the step succeeds with zero scrolls. Otherwise it
+If a match is already present the step succeeds with zero scrolls and no
+`delivery_status`, because nothing was delivered. Otherwise it
 sends one ordinary `scroll`, waits 50 ms for the app to settle, snapshots again,
 and repeats for at most 60 seconds overall. The host never receives a
 `scroll_until` op, so this runs against any host that already lists ordinary

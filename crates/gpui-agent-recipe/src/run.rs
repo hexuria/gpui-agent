@@ -637,7 +637,7 @@ fn scroll_until_step(
         .map_err(|failure| scroll_failure(failure, until, 0))?;
     let success = |node: String, steps: u64, revision: Option<u64>| {
         let mut response = Response::ok("scroll_until");
-        response.delivery_status = Some(DeliveryStatus::DeliveredVerified);
+        response.delivery_status = (steps > 0).then_some(DeliveryStatus::DeliveredVerified);
         response.result = Some(serde_json::json!({
             "found": true,
             "node": node,

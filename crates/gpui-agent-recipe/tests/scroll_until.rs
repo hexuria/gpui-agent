@@ -118,6 +118,7 @@ fn already_visible_scrolls_zero_times() {
     let host = host(Some(0));
     let receipt = run(&host, &json_recipe(5)).expect("run");
     assert_eq!(receipt.steps[0].result.as_ref().unwrap()["steps"], 0);
+    assert_eq!(receipt.steps[0].delivery_status, None);
     assert_eq!(host.host().lock().unwrap().scrolls, 0);
 }
 
