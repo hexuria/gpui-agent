@@ -70,6 +70,17 @@ pub enum SchemaKind {
     Id,
 }
 
+impl SchemaKind {
+    /// The `snake_case` wire spelling (`protocol`, `invoke`, `id`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Protocol => "protocol",
+            Self::Invoke => "invoke",
+            Self::Id => "id",
+        }
+    }
+}
+
 /// A schema's declared side effects (fail closed: unknown = Write).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

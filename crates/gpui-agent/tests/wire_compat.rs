@@ -15,6 +15,47 @@ fn protocol_version_is_two() {
     assert_eq!(PROTOCOL_VERSION, 2, "I2: protocol stays additive at v2");
 }
 
+/// `invokes` is additive: a bare unit variant with no fields of its own,
+/// so the request line is exactly the op tag — the same shape `events`,
+/// `revision` and `keybindings` already use.
+#[test]
+fn invokes_request_bytes_are_pinned() {
+    assert_eq!(line(Op::Invokes), r#"{"v":2,"id":"1","op":"invokes"}"#);
+    let back: Request = serde_json::from_str(r#"{"v":2,"id":"1","op":"invokes"}"#).unwrap();
+    assert!(matches!(back.op, Op::Invokes));
+}
+
+/// The `invokes` reply rides the additive `result` payload like
+/// `keybindings` does: `{"invokes":[…]}` with self-describing rows, and
+/// the client parse helper tolerates a host that omits it.
+#[test]
+fn invokes_response_shape_is_pinned() {
+    use gpui_agent::invoke::{InvokeArg, InvokeArgType, InvokeEffect, InvokeSpec};
+
+    let table = vec![
+        InvokeSpec::new("todo.add", "Create a todo item from a title.")
+            .with_effects(vec![InvokeEffect::Write])
+            .with_arg(InvokeArg::required("title", InvokeArgType::String)),
+        InvokeSpec::new("todo.list", "List todo items.")
+            .with_effects(vec![InvokeEffect::Read])
+            .idempotent(),
+    ];
+    let mut resp = Response::ok("1");
+    resp.result = Some(gpui_agent::invoke_table_json(&table));
+    // Inside the `result` payload the keys are sorted: the envelope is a
+    // struct (declaration order) but the payload is a `serde_json::Value`
+    // map, exactly like the `keybindings` rows.
+    assert_eq!(
+        serde_json::to_string(&resp).unwrap(),
+        r#"{"v":2,"id":"1","ok":true,"result":{"invokes":[{"args":[{"name":"title","required":true,"type":"string"}],"description":"Create a todo item from a title.","effects":["write"],"idempotent":false,"name":"todo.add"},{"args":[],"description":"List todo items.","effects":["read"],"idempotent":true,"name":"todo.list"}]}}"#
+    );
+    let parsed = InvokeSpec::table_from(resp.result.as_ref()).unwrap();
+    assert_eq!(parsed, table);
+    // A host that predates the op answers unsupported_op; an empty table
+    // parses as empty, never as a parse failure.
+    assert_eq!(InvokeSpec::table_from(None).unwrap(), vec![]);
+}
+
 #[test]
 fn request_bytes_are_pinned() {
     let cases: [(Op, &str); 20] = [

@@ -603,10 +603,30 @@ fn take_non_empty_token(token: Option<String>) -> Option<String> {
 }
 
 #[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one bool per CLI arg: was it typed on the command line — flags are the interface"
+)]
 struct CliSources {
     token: bool,
     addr: bool,
     connect: bool,
+    session: bool,
+}
+
+/// True when the global arg `id` came from the command line at any level of
+/// the parse. The target selectors are global args, so `--addr` may sit
+/// before or after the subcommand; clap records it on the matches of the
+/// level it was typed at. `id` must be global: `value_source` panics on an
+/// id a matches level does not define.
+fn from_command_line(matches: &clap::ArgMatches, id: &str) -> bool {
+    if matches.value_source(id) == Some(ValueSource::CommandLine) {
+        return true;
+    }
+    match matches.subcommand() {
+        Some((_, sub)) => from_command_line(sub, id),
+        None => false,
+    }
 }
 
 fn parse_cli_from<I, T>(args: I) -> (Cli, CliSources)
@@ -616,9 +636,12 @@ where
 {
     let matches = Cli::command().get_matches_from(args);
     let sources = CliSources {
+        // `token` is not global: it is only valid before the subcommand,
+        // so the top-level matches are the only level that can hold it.
         token: matches.value_source("token") == Some(ValueSource::CommandLine),
-        addr: matches.value_source("addr") == Some(ValueSource::CommandLine),
-        connect: matches.value_source("connect") == Some(ValueSource::CommandLine),
+        addr: from_command_line(&matches, "addr"),
+        connect: from_command_line(&matches, "connect"),
+        session: from_command_line(&matches, "session"),
     };
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     (cli, sources)
@@ -736,6 +759,18 @@ fn require_recipe_mcp_token(token: Option<&str>) -> Result<&str> {
     }
 }
 
+/// True when the user aimed the CLI at a host — `--addr`, `--connect` or
+/// `--session` typed on the command line. The read-only recipe commands
+/// (validate/plan/resolve) stay offline without one; with one they read
+/// the host's live invoke table so validation matches what the app
+/// would actually answer. Only the command line counts: the matching
+/// environment variables are ambient — often set for a whole shell or CI
+/// job, sometimes stale — and an offline `recipe validate` must not dial
+/// out (or fail on a dangling `GPUI_AGENT_SESSION`) because one is set.
+fn target_selector_supplied(sources: CliSources) -> bool {
+    sources.addr || sources.connect || sources.session
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one dispatch arm per subcommand; splitting scatters the CLI map"
@@ -782,7 +817,10 @@ fn run() -> Result<()> {
                 | RecipeCommand::Resolve { .. },
             ..
         }
-    ) {
+    ) && !target_selector_supplied(sources)
+    {
+        // Offline is the default for the read-only recipe commands: no
+        // target named, no host contacted, files only.
         let Command::Recipe { schema, action } = cli.command else {
             unreachable!();
         };
@@ -892,7 +930,17 @@ fn run() -> Result<()> {
             })?;
             Some(connect(addr, request_timeout).with_token(token))
         } else {
-            None
+            // validate/plan/resolve reach the connected path only when the
+            // user named a target (`--addr` / `--connect` / `--session`):
+            // validate against the live table. The token is used when one
+            // is configured but never required — unless the host itself
+            // refuses the read without one, which surfaces as the host's
+            // own auth error.
+            let mut client = connect(addr, request_timeout);
+            if let Some(token) = token {
+                client = client.with_token(token);
+            }
+            Some(client)
         };
         return recipe_cmd::run(client, action, &schema);
     }
@@ -2335,6 +2383,65 @@ mod tests {
         assert!(err.contains("recipe run"), "{err}");
         assert!(err.contains("mcp"), "{err}");
         assert_eq!(require_recipe_mcp_token(Some("secret")).unwrap(), "secret");
+    }
+
+    #[test]
+    fn target_selector_is_exactly_addr_connect_or_session() {
+        let supplied = |args: &[&str]| parse_cli_from(args.iter().copied()).1;
+        assert!(
+            !target_selector_supplied(supplied(&["gpui-agent", "recipe", "validate", "x.json"])),
+            "no selector: validate stays offline"
+        );
+        assert!(target_selector_supplied(supplied(&[
+            "gpui-agent",
+            "--addr",
+            "127.0.0.1:17421",
+            "recipe",
+            "validate",
+            "x.json",
+        ])));
+        assert!(target_selector_supplied(supplied(&[
+            "gpui-agent",
+            "--connect",
+            "todo",
+            "recipe",
+            "validate",
+            "x.json",
+        ])));
+        assert!(target_selector_supplied(supplied(&[
+            "gpui-agent",
+            "--session",
+            "s",
+            "recipe",
+            "validate",
+            "x.json",
+        ])));
+
+        // The selectors are global args: typing them after the subcommand
+        // is the same explicit aim, so it counts too.
+        assert!(
+            target_selector_supplied(supplied(&[
+                "gpui-agent",
+                "recipe",
+                "validate",
+                "x.json",
+                "--addr=127.0.0.1:17421",
+            ])),
+            "a selector after the subcommand still counts"
+        );
+
+        // A token is not a target: it authorizes, it does not locate.
+        assert!(
+            !target_selector_supplied(supplied(&[
+                "gpui-agent",
+                "--token",
+                "t",
+                "recipe",
+                "validate",
+                "x.json",
+            ])),
+            "a token alone must not turn offline validation into a dial-out"
+        );
     }
 
     #[test]

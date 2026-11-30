@@ -52,6 +52,18 @@ pub trait AgentHost: Send {
         Vec::new()
     }
 
+    /// The invoke table this host publishes ([`crate::invoke::InvokeSpec`]
+    /// rows), in declaration order.
+    ///
+    /// Empty — the default — means the read-only `invokes` op is refused
+    /// with `unsupported_op` and `hello.features` omits the capability:
+    /// the host is indistinguishable from one built before the op
+    /// existed, and clients fall back to schema files. A non-empty table
+    /// is served by the shared dispatch; `dispatch` never sees the op.
+    fn invokes(&self) -> Vec<crate::invoke::InvokeSpec> {
+        Vec::new()
+    }
+
     /// Whether this app currently has OS / window focus.
     ///
     /// Used for `scope=focused`. Default fail-closed (`false`). Desktop

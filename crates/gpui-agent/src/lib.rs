@@ -32,6 +32,8 @@ pub mod event;
 pub mod hmac_auth;
 /// The platform-side host trait.
 pub mod host;
+/// Host-declared invoke metadata and the pre-dispatch argument check.
+pub mod invoke;
 /// Action-id keymap dispatch.
 pub mod keybinding;
 /// Cross-thread inbox for posting work onto a UI thread.
@@ -76,6 +78,9 @@ pub use hmac_auth::{
     Challenge, challenge_for_nonce, hex_decode, hex_encode, hmac_hex, hmac_verify,
 };
 pub use host::AgentHost;
+pub use invoke::{
+    InvokeArg, InvokeArgType, InvokeEffect, InvokeSpec, check_invoke_args, invoke_table_json,
+};
 pub use keybinding::{
     KEYBINDING_UNAVAILABLE, KeybindingInfo, KeybindingRequest, authorize_keybinding,
     authorize_keybinding_op, binding_is_dangerous, complete_keybinding_action,
@@ -87,9 +92,9 @@ pub use ndjson::{line_is_blank, read_limited_line, read_limited_line_into, write
 pub use outline::{Outline, OutlineNode, OutlineOptions, outline};
 pub use protocol::{
     ASSERT_STATES_FEATURE, AssertSpec, CARET_SELECTION_FEATURE, DeliveryMode, DeviceInfo,
-    HelloAuth, HelloInfo, KeybindingScope, Op, PROTOCOL_VERSION, PlatformKind, ReadBack, Request,
-    Response, ScreenshotMode, SnapshotFormat, SwipeDirection, SystemAction, TEXT_PLACEMENT_FEATURE,
-    UNSUPPORTED_OP, is_unsupported_op, unsupported_op,
+    HelloAuth, HelloInfo, INVOKES_FEATURE, KeybindingScope, Op, PROTOCOL_VERSION, PlatformKind,
+    ReadBack, Request, Response, ScreenshotMode, SnapshotFormat, SwipeDirection, SystemAction,
+    TEXT_PLACEMENT_FEATURE, UNSUPPORTED_OP, is_unsupported_op, unsupported_op,
 };
 pub use screenshot::{
     SCREENSHOT_BACKEND_SCREENCAPTURE, SCREENSHOT_UNAVAILABLE, TEST_PNG, accept_written_png,

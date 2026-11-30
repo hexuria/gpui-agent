@@ -294,6 +294,23 @@ pub fn handle_request_cached(
             resp.result = Some(crate::keybinding_list_json(&host.keybindings()));
             resp
         }
+        Op::Invokes => {
+            // Read-only, answered here for every host. An empty table is
+            // the default, so the op fails closed exactly as an old host
+            // does: `unsupported_op`, and `hello.features` omits the
+            // capability (see `hello_response`).
+            let table = host.invokes();
+            if table.is_empty() {
+                Response::err(
+                    req.id,
+                    crate::protocol::unsupported_op(crate::protocol::INVOKES_FEATURE),
+                )
+            } else {
+                let mut resp = Response::ok(&req.id);
+                resp.result = Some(crate::invoke::invoke_table_json(&table));
+                resp
+            }
+        }
         Op::Events { since, limit } => match host.event_ring() {
             None => Response::err(req.id, "events unsupported on this host"),
             Some(ring) => {
@@ -529,6 +546,14 @@ fn hello_response(host: &dyn AgentHost, id: &str, expected_token: Option<&str>) 
     }
     if host.event_ring().is_some() && !hello.features.iter().any(|f| f == "events") {
         hello.features.push("events".into());
+    }
+    if !host.invokes().is_empty()
+        && !hello
+            .features
+            .iter()
+            .any(|f| f == crate::protocol::INVOKES_FEATURE)
+    {
+        hello.features.push(crate::protocol::INVOKES_FEATURE.into());
     }
     resp.hello = Some(hello);
     resp
@@ -1054,6 +1079,86 @@ mod tests {
         let resp = handle_request(&mut host, Request::new("1", Op::Hello), None, None);
         let features = resp.hello.unwrap().features;
         assert!(features.iter().any(|f| f == "events"));
+    }
+
+    /// A host that publishes an invoke table (`invokes` feature fixture).
+    struct TableHost;
+
+    impl AgentHost for TableHost {
+        fn hello(&self) -> HelloInfo {
+            EmptyHost.hello()
+        }
+        fn snapshot(&self) -> UiTree {
+            EmptyHost.snapshot()
+        }
+        fn dispatch(&mut self, _op: &Op) -> Result<DispatchResult, String> {
+            Err("unsupported".into())
+        }
+        fn invokes(&self) -> Vec<crate::invoke::InvokeSpec> {
+            vec![
+                crate::invoke::InvokeSpec::new("demo.ping", "Answer a ping.")
+                    .with_effects(vec![crate::invoke::InvokeEffect::Read])
+                    .idempotent()
+                    .with_arg(crate::invoke::InvokeArg::optional(
+                        "seed",
+                        crate::invoke::InvokeArgType::String,
+                    )),
+            ]
+        }
+    }
+
+    #[test]
+    fn invokes_op_lists_the_table() {
+        let mut host = TableHost;
+        let resp = handle_request(&mut host, Request::new("1", Op::Invokes), None, None);
+        assert!(resp.ok, "{resp:?}");
+        let rows = resp.result.expect("invokes result")["invokes"]
+            .as_array()
+            .expect("invokes array")
+            .clone();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "demo.ping");
+        assert_eq!(rows[0]["effects"], serde_json::json!(["read"]));
+        assert_eq!(rows[0]["idempotent"], true);
+        assert_eq!(
+            rows[0]["args"],
+            serde_json::json!([{"name": "seed", "type": "string", "required": false}])
+        );
+    }
+
+    #[test]
+    fn invokes_op_fails_closed_without_a_table() {
+        let mut host = EmptyHost;
+        let resp = handle_request(&mut host, Request::new("1", Op::Invokes), None, None);
+        assert!(!resp.ok);
+        let error = resp.error.expect("error");
+        assert!(
+            crate::protocol::is_unsupported_op(&error),
+            "empty table must read exactly like an old host: {error}"
+        );
+        assert_eq!(crate::error_code::error_code_of(&error), "unsupported_op");
+    }
+
+    #[test]
+    fn hello_advertises_invokes_only_with_a_table() {
+        let mut bare = EmptyHost;
+        let resp = handle_request(&mut bare, Request::new("1", Op::Hello), None, None);
+        let features = resp.hello.unwrap().features;
+        assert!(!features.iter().any(|f| f == "invokes"));
+
+        let mut host = TableHost;
+        let resp = handle_request(&mut host, Request::new("1", Op::Hello), None, None);
+        let features = resp.hello.unwrap().features;
+        assert!(features.iter().any(|f| f == "invokes"));
+    }
+
+    #[test]
+    fn invokes_op_never_reaches_host_dispatch() {
+        // The shared dispatch answers the op itself: a host whose own
+        // `dispatch` errors on everything still lists its table.
+        let mut host = TableHost;
+        let resp = handle_request(&mut host, Request::new("1", Op::Invokes), None, None);
+        assert!(resp.ok, "{resp:?}");
     }
 
     #[test]

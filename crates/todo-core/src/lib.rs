@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use gpui_agent::dispatch::DispatchResult;
 use gpui_agent::host::AgentHost;
+use gpui_agent::invoke::{InvokeArg, InvokeArgType, InvokeEffect, InvokeSpec, check_invoke_args};
 use gpui_agent::keybinding::{KeybindingInfo, keybinding_unavailable};
 use gpui_agent::protocol::{
     DeliveryMode, HelloInfo, KeybindingScope, Op, PROTOCOL_VERSION, PlatformKind,
@@ -371,6 +372,39 @@ impl TodoStore {
         ]
     }
 
+    /// One row per invoke this host answers, in wire order.
+    ///
+    /// The single declaration everything else reads: `AgentHost::invokes`
+    /// serves it, the `invoke` handler checks arguments against it before
+    /// dispatching, and the recipe layer exports it as the schema file.
+    /// The `id` arguments are `number` because that is what the committed
+    /// schema file declares; the handlers still narrow to `u64`.
+    pub fn invoke_table() -> Vec<InvokeSpec> {
+        vec![
+            InvokeSpec::new("todo.add", "Create a todo item from a title.")
+                .with_effects(vec![InvokeEffect::Write])
+                .with_arg(InvokeArg::required("title", InvokeArgType::String)),
+            InvokeSpec::new("todo.toggle", "Toggle a todo item's done state.")
+                .with_effects(vec![InvokeEffect::Write])
+                .with_arg(InvokeArg::required("id", InvokeArgType::Number)),
+            InvokeSpec::new("todo.delete", "Delete a todo item.")
+                .with_effects(vec![InvokeEffect::Write])
+                .with_arg(InvokeArg::required("id", InvokeArgType::Number)),
+            InvokeSpec::new("todo.list", "List todo items.")
+                .with_effects(vec![InvokeEffect::Read])
+                .idempotent(),
+            InvokeSpec::new("nav.go", "Navigate to a page (`todos` or `settings`).")
+                .with_effects(vec![InvokeEffect::Write])
+                .idempotent()
+                .with_arg(InvokeArg::required("page", InvokeArgType::String)),
+            InvokeSpec::new(
+                "todo.toggle_sidebar",
+                "Toggle the nav sidebar (sets todo-nav visible).",
+            )
+            .with_effects(vec![InvokeEffect::Write]),
+        ]
+    }
+
     /// Same bodies the GPUI keymap Action listeners call.
     ///
     /// Headless hosts *are* the handler (no GPUI). Desktop `embedded-host`
@@ -710,6 +744,10 @@ impl TodoStore {
     }
 
     fn invoke(&mut self, name: &str, args: &serde_json::Value) -> Result<DispatchResult, String> {
+        // Names and types are the table's job; values stay the handler's.
+        // A refusal here means nothing ran — the handler bodies below keep
+        // their own `ok_or`/`arg_id` extraction as the second line.
+        check_invoke_args(&Self::invoke_table(), name, args)?;
         match name {
             "todo.add" => {
                 let title = args
@@ -812,6 +850,10 @@ impl AgentHost for TodoStore {
         Self::keybinding_catalog()
     }
 
+    fn invokes(&self) -> Vec<InvokeSpec> {
+        Self::invoke_table()
+    }
+
     fn is_app_focused(&self) -> bool {
         self.app_focused
     }
@@ -870,6 +912,11 @@ impl AgentHost for TodoStore {
             Op::Keybinding { .. } => self.fire_keybinding(op),
             Op::Keybindings => Ok(DispatchResult::json(gpui_agent::keybinding_list_json(
                 &Self::keybinding_catalog(),
+            ))),
+            // The shared dispatch answers `invokes` itself; this arm keeps
+            // direct `dispatch` callers consistent with the wire.
+            Op::Invokes => Ok(DispatchResult::json(gpui_agent::invoke_table_json(
+                &Self::invoke_table(),
             ))),
             Op::Invoke { name, args } => {
                 let result = self.invoke(name, args);
@@ -1772,6 +1819,236 @@ mod tests {
             src.contains("defer_in"),
             "embedded-host must wait until after deferred Window::dispatch_action"
         );
+    }
+}
+
+#[cfg(test)]
+mod invoke_table_tests {
+    use super::*;
+    use gpui_agent::dispatch::handle_request;
+    use gpui_agent::invoke::{InvokeArg, InvokeArgType, InvokeEffect, InvokeSpec};
+    use gpui_agent::protocol::Request;
+
+    fn invoke(name: &str, args: serde_json::Value) -> Op {
+        Op::Invoke {
+            name: name.into(),
+            args,
+        }
+    }
+
+    #[test]
+    fn table_covers_exactly_the_handwritten_invokes() {
+        let table = TodoStore::invoke_table();
+        let names: Vec<&str> = table.iter().map(|spec| spec.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "todo.add",
+                "todo.toggle",
+                "todo.delete",
+                "todo.list",
+                "nav.go",
+                "todo.toggle_sidebar"
+            ]
+        );
+    }
+
+    #[test]
+    fn every_table_entry_has_a_dispatch_arm() {
+        // Drift guard: a name in the table but missing from the dispatch
+        // match would pass validation and then error `unknown invoke`.
+        let mut store = TodoStore::default();
+        let id = store.add("seed").expect("seed").id;
+        let valid_args: serde_json::Value = serde_json::json!({
+            "title": "x", "id": id, "page": "todos",
+        });
+        for spec in TodoStore::invoke_table() {
+            // Intersect the valid values with the declared argument names.
+            let args = serde_json::Value::Object(
+                spec.args
+                    .iter()
+                    .filter_map(|arg| {
+                        valid_args
+                            .get(&arg.name)
+                            .map(|value| (arg.name.clone(), value.clone()))
+                    })
+                    .collect(),
+            );
+            if let Err(err) = store.dispatch(&invoke(&spec.name, args)) {
+                assert!(
+                    !err.starts_with("unknown invoke"),
+                    "`{}` is in the table but has no dispatch arm: {err}",
+                    spec.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn table_rows_carry_the_schema_metadata() {
+        let table = TodoStore::invoke_table();
+        let by_name = |name: &str| table.iter().find(|spec| spec.name == name).expect(name);
+
+        let add = by_name("todo.add");
+        assert_eq!(add.effects, vec![InvokeEffect::Write]);
+        assert!(!add.idempotent);
+        assert_eq!(
+            add.args,
+            vec![InvokeArg::required("title", InvokeArgType::String)]
+        );
+
+        for name in ["todo.toggle", "todo.delete"] {
+            let spec = by_name(name);
+            assert_eq!(spec.effects, vec![InvokeEffect::Write], "{name}");
+            assert_eq!(
+                spec.args,
+                vec![InvokeArg::required("id", InvokeArgType::Number)],
+                "{name}"
+            );
+        }
+
+        let list = by_name("todo.list");
+        assert_eq!(list.effects, vec![InvokeEffect::Read]);
+        assert!(list.idempotent);
+        assert_eq!(list.args.len(), 0);
+
+        let nav = by_name("nav.go");
+        assert_eq!(nav.effects, vec![InvokeEffect::Write]);
+        assert!(nav.idempotent);
+        assert_eq!(
+            nav.args,
+            vec![InvokeArg::required("page", InvokeArgType::String)]
+        );
+
+        let sidebar = by_name("todo.toggle_sidebar");
+        assert_eq!(sidebar.effects, vec![InvokeEffect::Write]);
+        assert!(!sidebar.idempotent);
+        assert_eq!(sidebar.args.len(), 0);
+
+        // Descriptions are non-empty and match the committed schema file
+        // where it names the same invoke.
+        for spec in &table {
+            assert!(!spec.description.is_empty(), "{}", spec.name);
+        }
+        assert_eq!(add.description, "Create a todo item from a title.");
+        assert_eq!(
+            sidebar.description,
+            "Toggle the nav sidebar (sets todo-nav visible)."
+        );
+    }
+
+    #[test]
+    fn invokes_op_lists_the_table_over_the_wire() {
+        let mut store = TodoStore::default();
+        let resp = handle_request(&mut store, Request::new("1", Op::Invokes), None, None);
+        assert!(resp.ok, "{resp:?}");
+        let parsed = InvokeSpec::table_from(resp.result.as_ref()).expect("parse invokes");
+        assert_eq!(parsed, TodoStore::invoke_table());
+
+        let hello = handle_request(&mut store, Request::new("2", Op::Hello), None, None)
+            .hello
+            .expect("hello");
+        assert!(
+            hello.features.iter().any(|f| f == "invokes"),
+            "{:?}",
+            hello.features
+        );
+    }
+
+    #[test]
+    fn direct_dispatch_of_invokes_matches_the_wire_shape() {
+        let mut store = TodoStore::default();
+        let result = store.dispatch(&Op::Invokes).expect("invokes dispatch");
+        assert_eq!(
+            InvokeSpec::table_from(result.value.as_ref()).expect("parse"),
+            TodoStore::invoke_table()
+        );
+    }
+
+    #[test]
+    fn valid_invokes_still_dispatch_exactly_as_before() {
+        let mut store = TodoStore::default();
+        store
+            .dispatch(&invoke("todo.add", serde_json::json!({"title": "Milk"})))
+            .expect("add");
+        let id = store.items()[0].id;
+        store
+            .dispatch(&invoke("todo.toggle", serde_json::json!({"id": id})))
+            .expect("toggle");
+        assert!(store.items()[0].done);
+        store
+            .dispatch(&invoke("nav.go", serde_json::json!({"page": "settings"})))
+            .expect("nav.go");
+        assert_eq!(store.page(), Page::Settings);
+        store
+            .dispatch(&invoke("todo.toggle_sidebar", serde_json::Value::Null))
+            .expect("sidebar");
+        assert!(!store.sidebar_open());
+        store
+            .dispatch(&invoke("todo.delete", serde_json::json!({"id": id})))
+            .expect("delete");
+        assert_eq!(store.items().len(), 0);
+    }
+
+    #[test]
+    fn missing_required_arg_is_refused_before_the_handler() {
+        let mut store = TodoStore::default();
+        let rev = store.rev;
+        let err = store
+            .dispatch(&invoke("todo.add", serde_json::json!({})))
+            .unwrap_err();
+        assert_eq!(err, "invoke `todo.add` is missing required arg `title`");
+        assert_eq!(store.rev, rev, "a refused invoke must not mutate");
+    }
+
+    #[test]
+    fn mistyped_arg_is_refused_before_the_handler() {
+        let mut store = TodoStore::default();
+        let err = store
+            .dispatch(&invoke("todo.add", serde_json::json!({"title": 5})))
+            .unwrap_err();
+        assert_eq!(err, "invoke `todo.add` arg `title` must be string, got 5");
+    }
+
+    #[test]
+    fn undeclared_args_are_refused_instead_of_silently_ignored() {
+        let mut store = TodoStore::default();
+        let err = store
+            .dispatch(&invoke(
+                "todo.add",
+                serde_json::json!({"title": "x", "titl": "y"}),
+            ))
+            .unwrap_err();
+        assert_eq!(err, "invoke `todo.add` has no arg `titl` (declares: title)");
+        // Zero-arg invokes are closed too: junk no longer passes as a no-op.
+        let err = store
+            .dispatch(&invoke("todo.list", serde_json::json!({"junk": 1})))
+            .unwrap_err();
+        assert_eq!(err, "invoke `todo.list` has no arg `junk` (declares: none)");
+    }
+
+    #[test]
+    fn unknown_invoke_error_is_unchanged() {
+        let mut store = TodoStore::default();
+        let err = store
+            .dispatch(&invoke("todo.nuke", serde_json::Value::Null))
+            .unwrap_err();
+        assert_eq!(err, "unknown invoke `todo.nuke`");
+    }
+
+    #[test]
+    fn value_errors_stay_the_handlers_own() {
+        // The table checks names and types; `u64` narrowing and enum values
+        // stay with the handler, byte-for-byte.
+        let mut store = TodoStore::default();
+        let err = store
+            .dispatch(&invoke("todo.toggle", serde_json::json!({"id": 1.5})))
+            .unwrap_err();
+        assert_eq!(err, "expected args.id");
+        let err = store
+            .dispatch(&invoke("nav.go", serde_json::json!({"page": "mars"})))
+            .unwrap_err();
+        assert_eq!(err, "unknown page `mars`");
     }
 }
 

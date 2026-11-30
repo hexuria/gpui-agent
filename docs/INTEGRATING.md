@@ -114,6 +114,70 @@ helper the sample stores use). It replaces "assert then click" races:
 the client proves it is acting on the exact node it last observed.
 Hosts that support it list `expect_fingerprint` in `hello.features`.
 
+### The invoke table
+
+Only the app knows its invokes. Declare each one **once**, in a table,
+and everything else comes from the table — `keybindings` is the
+precedent:
+
+```rust
+use gpui_agent::invoke::{InvokeArg, InvokeArgType, InvokeEffect, InvokeSpec};
+
+fn invoke_table() -> Vec<InvokeSpec> {
+    vec![
+        InvokeSpec::new("todo.add", "Create a todo item from a title.")
+            .with_effects(vec![InvokeEffect::Write])
+            .with_arg(InvokeArg::required("title", InvokeArgType::String)),
+        InvokeSpec::new("todo.list", "List todo items.")
+            .with_effects(vec![InvokeEffect::Read])
+            .idempotent(),
+    ]
+}
+
+impl AgentHost for MyStore {
+    fn invokes(&self) -> Vec<InvokeSpec> {
+        invoke_table()
+    }
+    // …
+}
+```
+
+Four things read that one declaration:
+
+1. **The wire listing.** The shared dispatch answers the read-only
+   `invokes` op itself (`{"invokes":[{name, description, effects,
+   idempotent, args}…]}`); `dispatch` never sees it. Clients read it
+   with `AgentClient::invoke_table()`.
+2. **The pre-dispatch argument check.** Call
+   `gpui_agent::check_invoke_args(&table, name, args)?` at the top of
+   your `invoke` handler: every required argument present, no
+   undeclared name (a typo never reaches the handler as a silent
+   no-op), declared wire types respected. Values stay the handler's own
+   job — this is the names-and-types gate.
+3. **The schema file, made not written.**
+   `gpui_agent_recipe::schema_file_json_from_invoke_table(&table)`
+   exports the `{"schemas":[…]}` shape `--schema` reads, so editors and
+   CI keep working with no app running. Pin it with a test that
+   compares the export against the committed file — a file that drifts
+   from the table fails the test, instead of failing your agents. (The
+   sample todo host is the proof of why: its `nav.go` was answered in
+   the Rust dispatch without ever reaching the hand-written
+   `examples/schemas/todo.json` — nothing compared the two.)
+4. **Live recipe validation.** `recipe validate` / `plan` / `resolve`
+   with a target, `recipe run` always, and every MCP recipe tool merge
+   the table into the schema registry before validating — live rows
+   replace same-name file rows wholesale, file-only rows survive, and a
+   row colliding with a protocol op or stable id is a hard error.
+   Details: [RECIPES.md](RECIPES.md#invoke-and-app-schemas).
+
+**Compatibility.** The default `invokes()` is empty, and an empty table
+is indistinguishable from a pre-feature host: the op is refused with
+`unsupported_op` and `hello.features` omits `invokes`. Clients fall
+back to schema files exactly as before — additive only, no wire version
+bump. What the table deliberately does not carry yet: aliases and
+refused names have no representation, and result shapes / intent
+keywords stay documentation in the schema file, not metadata here.
+
 ## 3. Assign stable ids
 
 Ids are **your** contract with agents. Prefer names that survive layout
@@ -166,7 +230,8 @@ thread can paint between tries. `wait` remains ready/paint only.
 
 Put domain language in one of two places — **not** in a fork of the CLI:
 
-1. **Host `invoke` names** (`prefs.set`, `mail.archive`)
+1. **Host `invoke` names** (`prefs.set`, `mail.archive`) — declared in
+   the [invoke table](#the-invoke-table), never loose in the dispatch
 2. **Agent prompts** (“to add a task, `set-value todo-input` then `click todo-add`”)
 
 `examples/todo.sh` shows how a sample app can wrap `invoke` in a shell
@@ -205,6 +270,9 @@ reuses a single TCP session across `tools/call`.
 - [ ] Page roots assertable after nav clicks
 - [ ] Overlays/sidebar/modals: stable id + `visible` (keep the node when closed if agents must assert “known but hidden”)
 - [ ] Honest bounds for `in_viewport`; headless stays `in_viewport_unavailable`
+- [ ] `invokes()` returns the one table every invoke is declared in;
+      `check_invoke_args` gates the handler; a test pins every table
+      row to a dispatch arm and the committed schema file to the export
 - [ ] Optional `invoke` map documented for agents
 - [ ] Optional: check in a JSON `recipe` of those ops so agents run one
       CLI invocation instead of one process per click

@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use gpui_agent::invoke::{InvokeEffect, InvokeSpec};
 use serde_json::json;
 
 use crate::error::{RecipeError, RecipeErrorCode, err};
@@ -43,6 +44,74 @@ impl Registry {
             self.insert(schema)?;
         }
         Ok(())
+    }
+
+    /// Merge a host's **live** invoke table into self; the live row wins.
+    ///
+    /// Unlike [`merge`](Self::merge) — where two files naming one schema
+    /// is an error, because neither knows the other — a file schema and
+    /// the live host table naming one invoke is *not* a conflict: the
+    /// file was always a hand-written copy of what the app answers, and
+    /// the app is the authority. So a same-name `Invoke` entry is
+    /// replaced, never merged around, and file rows the table does not
+    /// name are untouched. A stale file can extend the table's coverage
+    /// but never contradict it.
+    ///
+    /// Two collisions stay errors, because replacing there would corrupt
+    /// something that is not the same invoke at all:
+    ///
+    /// - the table repeats a name in its own rows;
+    /// - the table names a `Protocol` or `Id` schema (an invoke called
+    ///   `click` or `todo-input`): one registry key cannot describe both,
+    ///   and keeping either silently misvalidates the other. That is a
+    ///   host naming bug — invokes belong in an app-prefixed namespace
+    ///   (`todo.add`), and the error says so.
+    ///
+    /// The merge is all-or-nothing: a rejected table changes nothing.
+    /// Returns the number of rows merged.
+    ///
+    /// # Errors
+    /// [`RecipeErrorCode::InvalidSchema`] naming the duplicate or the
+    /// colliding non-invoke schema.
+    pub fn merge_live_table(&mut self, table: &[InvokeSpec]) -> Result<usize, RecipeError> {
+        let mut converted = Vec::with_capacity(table.len());
+        for spec in table {
+            let schema = op_schema_from_invoke(spec);
+            schema.validate()?;
+            if converted
+                .iter()
+                .any(|row: &OpSchema| row.name == schema.name)
+            {
+                return Err(err(
+                    RecipeErrorCode::InvalidSchema,
+                    format!("live invoke table repeats `{}`", schema.name),
+                ));
+            }
+            if let Some(existing) = self.schemas.get(&schema.name) {
+                match existing.kind {
+                    SchemaKind::Invoke => {}
+                    other => {
+                        return Err(err(
+                            RecipeErrorCode::InvalidSchema,
+                            format!(
+                                "live invoke `{}` collides with the registered {} schema of the same name; rename the invoke into the app's own namespace (e.g. `app.{}`) — one name cannot describe both",
+                                schema.name,
+                                other.as_str(),
+                                schema.name,
+                            ),
+                        ));
+                    }
+                }
+            }
+            converted.push(schema);
+        }
+        let count = converted.len();
+        for schema in converted {
+            // Validated above; `insert` replacing the same-name Invoke
+            // row *is* the live-wins rule.
+            self.insert(schema)?;
+        }
+        Ok(count)
     }
 
     /// Look a schema up by name.
@@ -142,6 +211,14 @@ pub fn protocol_registry() -> Registry {
             vec![Effect::Read],
             true,
             &["revision", "rev"],
+            &[],
+        ),
+        protocol(
+            "invokes",
+            "List the host's declared invoke table.",
+            vec![Effect::Read],
+            true,
+            &["invokes", "table"],
             &[],
         ),
         protocol(
@@ -432,9 +509,234 @@ pub fn registry_from_schema_paths(paths: &[PathBuf]) -> Result<Registry, RecipeE
     Ok(reg)
 }
 
+/// Convert one host invoke-table row into the schema shape.
+///
+/// The mapping is lossless for everything the table declares: kind is
+/// always `Invoke`, required names come from the argument specs, and
+/// `args` is always `Some` — even empty — so the schema is closed
+/// exactly like the table. `verified` is true because the app itself is
+/// the source; result shapes and keywords stay unrepresented (the table
+/// does not carry them), matching what a hand-written file may omit.
+pub fn op_schema_from_invoke(spec: &InvokeSpec) -> OpSchema {
+    let effects = spec
+        .effects
+        .iter()
+        .map(|effect| match effect {
+            InvokeEffect::Read => Effect::Read,
+            InvokeEffect::Write => Effect::Write,
+            InvokeEffect::Exit => Effect::Exit,
+        })
+        .collect();
+    let args: BTreeMap<String, ArgSchema> = spec
+        .args
+        .iter()
+        .map(|arg| {
+            (
+                arg.name.clone(),
+                ArgSchema {
+                    ty: arg.ty.as_str().to_string(),
+                    required: arg.required,
+                },
+            )
+        })
+        .collect();
+    OpSchema {
+        name: spec.name.clone(),
+        kind: SchemaKind::Invoke,
+        description: spec.description.clone(),
+        effects,
+        idempotent: spec.idempotent,
+        verified: true,
+        required: spec
+            .args
+            .iter()
+            .filter(|arg| arg.required)
+            .map(|arg| arg.name.clone())
+            .collect(),
+        args: Some(args),
+        result: None,
+        keywords: Vec::new(),
+    }
+}
+
+/// Convert a host invoke table into a registry of `Invoke` schemas.
+///
+/// Duplicate names are rejected rather than replaced: in a file they are
+/// a merge error, and the generated file must not hide them either.
+///
+/// # Errors
+/// [`RecipeErrorCode::InvalidSchema`] on a duplicate or invalid row.
+pub fn registry_from_invoke_table(table: &[InvokeSpec]) -> Result<Registry, RecipeError> {
+    let mut reg = Registry::new();
+    for spec in table {
+        if reg.get(&spec.name).is_some() {
+            return Err(err(
+                RecipeErrorCode::InvalidSchema,
+                format!("duplicate schema `{}`", spec.name),
+            ));
+        }
+        reg.insert(op_schema_from_invoke(spec))?;
+    }
+    Ok(reg)
+}
+
+/// Fetch the host's live invoke table through `client` and merge it
+/// into `registry` with [`Registry::merge_live_table`].
+///
+/// This is the one composition the CLI and the MCP server both use, so
+/// the fallback contract lives in exactly one place: a host without a
+/// table (old, or declaring none) yields an empty merge and validation
+/// is the files', exactly as before; a host with a table is
+/// authoritative for every invoke it names. The fetch failing — the
+/// host unreachable, auth refused, the reply malformed — is
+/// [`RecipeErrorCode::LiveSchema`], not a silent file fallback: the
+/// caller asked for the live truth and a stale file must not stand in
+/// for it.
+///
+/// # Errors
+/// [`RecipeErrorCode::LiveSchema`] when the table cannot be read;
+/// [`RecipeErrorCode::InvalidSchema`] when a read table cannot merge
+/// (see [`Registry::merge_live_table`]).
+pub fn merge_live_invokes(
+    registry: &mut Registry,
+    client: &mut gpui_agent::client::AgentClient,
+) -> Result<usize, RecipeError> {
+    let table = client.invoke_table().map_err(|e| {
+        err(
+            RecipeErrorCode::LiveSchema,
+            format!("the host's live invoke table could not be read: {e}"),
+        )
+    })?;
+    registry.merge_live_table(&table)
+}
+
+/// Export a host invoke table in the schema-file shape
+/// (`{"schemas": […]}`) that [`load_schema_file`] reads.
+///
+/// The file is made, not written: a host that declares its invokes once
+/// in the table regenerates this file instead of keeping a hand-written
+/// copy in step. Merging the result with [`protocol_registry`] is the
+/// caller's job, exactly as with a loaded file.
+///
+/// # Panics
+///
+/// Never in practice — [`crate::OpSchema`] always serializes — but the
+/// conversion uses `expect` rather than a lossy fallback.
+pub fn schema_file_json_from_invoke_table(table: &[InvokeSpec]) -> serde_json::Value {
+    let schemas: Vec<serde_json::Value> = table
+        .iter()
+        .map(|spec| {
+            serde_json::to_value(op_schema_from_invoke(spec)).expect("OpSchema always serializes")
+        })
+        .collect();
+    json!({ "schemas": schemas })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_agent::invoke::{InvokeArg, InvokeArgType, InvokeEffect, InvokeSpec};
+
+    fn sample_table() -> Vec<InvokeSpec> {
+        vec![
+            InvokeSpec::new("todo.add", "Create a todo item from a title.")
+                .with_effects(vec![InvokeEffect::Write])
+                .with_arg(InvokeArg::required("title", InvokeArgType::String)),
+            InvokeSpec::new("todo.list", "List todo items.")
+                .with_effects(vec![InvokeEffect::Read])
+                .idempotent(),
+        ]
+    }
+
+    #[test]
+    fn op_schema_from_invoke_maps_every_declared_field() {
+        let schema = op_schema_from_invoke(&sample_table()[0]);
+        assert_eq!(schema.name, "todo.add");
+        assert_eq!(schema.kind, SchemaKind::Invoke);
+        assert_eq!(schema.description, "Create a todo item from a title.");
+        assert_eq!(schema.effects, vec![Effect::Write]);
+        assert!(!schema.idempotent);
+        assert!(schema.verified, "the app itself is the source");
+        assert_eq!(schema.required, vec!["title".to_string()]);
+        schema.validate().expect("converted schema is valid");
+        let args = schema.args.expect("args always listed");
+        assert_eq!(args.len(), 1);
+        assert_eq!(args["title"].ty, "string");
+        assert!(args["title"].required);
+    }
+
+    #[test]
+    fn op_schema_from_invoke_closes_zero_arg_invokes() {
+        let schema = op_schema_from_invoke(&sample_table()[1]);
+        assert_eq!(schema.effects, vec![Effect::Read]);
+        assert!(schema.idempotent);
+        assert_eq!(schema.required.len(), 0);
+        // `Some({})`, not `None`: the table knows the invoke takes no
+        // arguments, so an arg passed anyway is refused downstream.
+        assert_eq!(schema.args, Some(BTreeMap::new()));
+    }
+
+    #[test]
+    fn schema_file_json_roundtrips_through_load_schema_file() {
+        let json = schema_file_json_from_invoke_table(&sample_table());
+        let path = std::env::temp_dir().join(format!(
+            "gpui-agent-exported-schema-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+        let reg = load_schema_file(&path).expect("exported file must parse as a schema file");
+        let _ = std::fs::remove_file(&path);
+        let schema = reg.get("todo.add").expect("todo.add");
+        assert_eq!(schema.required, vec!["title".to_string()]);
+        assert_eq!(schema.args.as_ref().unwrap()["title"].ty, "string");
+        assert!(reg.get("todo.list").expect("todo.list").idempotent);
+    }
+
+    #[test]
+    fn registry_from_invoke_table_rejects_duplicates() {
+        let mut table = sample_table();
+        table.push(table[0].clone());
+        let err = registry_from_invoke_table(&table).unwrap_err().to_string();
+        assert!(err.contains("duplicate schema `todo.add`"), "{err}");
+    }
+
+    #[test]
+    fn converted_registry_validates_recipes_like_the_handwritten_file() {
+        let table = sample_table();
+        let mut reg = protocol_registry();
+        reg.merge(registry_from_invoke_table(&table).unwrap())
+            .expect("no overlap with protocol names");
+
+        let good = crate::recipe::parse_recipe_source(
+            r#"{
+                "name": "x",
+                "steps": [{"id": "a", "op": "invoke", "name": "todo.add", "args": {"title": "x"}}]
+            }"#,
+            "x",
+            true,
+        )
+        .unwrap();
+        crate::recipe::validate_recipe(&good, &reg).expect("valid args pass");
+
+        for (args, detail) in [
+            ("{}", "missing required arg `title`"),
+            (r#"{"title": 5}"#, "must be string"),
+            (r#"{"title": "x", "junk": 1}"#, "has no arg `junk`"),
+        ] {
+            let bad = crate::recipe::parse_recipe_source(
+                &format!(
+                    r#"{{"name": "x", "steps": [{{"id": "a", "op": "invoke", "name": "todo.add", "args": {args}}}]}}"#
+                ),
+                "x",
+                true,
+            )
+            .unwrap();
+            let err = crate::recipe::validate_recipe(&bad, &reg)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(detail), "{detail} not in {err}");
+        }
+    }
 
     #[test]
     fn todo_registry_has_verified_invoke_names() {
@@ -449,6 +751,151 @@ mod tests {
         assert!(reg.get("assert").unwrap().idempotent);
         assert!(reg.get("screenshot").unwrap().idempotent);
         assert!(reg.get("todo-input").is_some());
+    }
+
+    /// A hand-written file row for `todo.add` gone stale: the app renamed
+    /// its argument to `title` and the file still says `titl`. The live
+    /// table must replace it, not merge around it.
+    fn stale_file_registry() -> Registry {
+        let mut reg = protocol_registry();
+        let mut args = BTreeMap::new();
+        args.insert("titl".into(), arg("string", true));
+        reg.insert(OpSchema {
+            name: "todo.add".into(),
+            kind: SchemaKind::Invoke,
+            description: "stale copy".into(),
+            effects: vec![Effect::Read], // wrong on purpose: the file drifted
+            idempotent: true,
+            verified: false,
+            required: vec!["titl".into()],
+            args: Some(args),
+            result: None,
+            keywords: vec!["stale".into()],
+        })
+        .expect("stale file row is itself valid");
+        // An invoke the live table does not know: the file's own coverage.
+        reg.insert(OpSchema {
+            name: "todo.legacy".into(),
+            kind: SchemaKind::Invoke,
+            description: "only in the file".into(),
+            effects: vec![Effect::Write],
+            idempotent: false,
+            verified: false,
+            required: vec![],
+            args: Some(BTreeMap::new()),
+            result: None,
+            keywords: vec![],
+        })
+        .expect("file-only row is valid");
+        reg
+    }
+
+    #[test]
+    fn merge_live_table_replaces_stale_file_rows_keeps_unrelated_ones() {
+        let mut reg = stale_file_registry();
+        let merged = reg.merge_live_table(&sample_table()).expect("merge");
+        assert_eq!(merged, 2);
+
+        // The live row wins every field the file drifted on.
+        let add = reg.get("todo.add").expect("todo.add");
+        assert_eq!(add.required, vec!["title".to_string()]);
+        assert_eq!(add.effects, vec![Effect::Write]);
+        assert!(!add.idempotent);
+        assert!(add.verified, "the app itself is the source");
+        assert_eq!(add.description, "Create a todo item from a title.");
+        let recipe = crate::recipe::parse_recipe_source(
+            r#"{
+                "name": "x",
+                "steps": [{"id": "a", "op": "invoke", "name": "todo.add", "args": {"title": "x"}}]
+            }"#,
+            "x",
+            true,
+        )
+        .unwrap();
+        crate::recipe::validate_recipe(&recipe, &reg)
+            .expect("the live args validate, not the stale file's");
+        // …and the stale spelling is now refused, exactly as the app refuses it.
+        let stale = crate::recipe::parse_recipe_source(
+            r#"{
+                "name": "x",
+                "steps": [{"id": "a", "op": "invoke", "name": "todo.add", "args": {"titl": "x"}}]
+            }"#,
+            "x",
+            true,
+        )
+        .unwrap();
+        let err = crate::recipe::validate_recipe(&stale, &reg)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing required arg `title`"), "{err}");
+
+        // File rows the table does not name survive untouched — a file can
+        // extend coverage the running host does not confirm yet.
+        assert_eq!(
+            reg.get("todo.legacy")
+                .expect("file-only row survives")
+                .description,
+            "only in the file"
+        );
+        // Protocol rows are untouched too.
+        assert!(reg.get("click").is_some());
+        assert!(reg.get("invokes").is_some());
+    }
+
+    #[test]
+    fn merge_live_table_refuses_a_table_that_repeats_a_name() {
+        let mut table = sample_table();
+        table.push(table[0].clone());
+        let mut reg = protocol_registry();
+        let err = reg.merge_live_table(&table).unwrap_err();
+        assert_eq!(err.code, RecipeErrorCode::InvalidSchema);
+        assert!(err.to_string().contains("repeats `todo.add`"), "{err}");
+    }
+
+    #[test]
+    fn merge_live_table_refuses_collisions_with_protocol_and_id_kinds() {
+        for (name, kind_word) in [("click", "protocol"), ("todo-input", "id")] {
+            let table = vec![InvokeSpec::new(name, "badly named invoke")];
+            let mut reg = todo_registry();
+            let err = reg.merge_live_table(&table).unwrap_err();
+            assert_eq!(err.code, RecipeErrorCode::InvalidSchema, "{name}");
+            let text = err.to_string();
+            assert!(text.contains(&format!("`{name}`")), "{text}");
+            assert!(text.contains(kind_word), "{text}");
+            // All-or-nothing: the failed merge changed nothing.
+            assert_eq!(
+                reg.get(name).expect("untouched").kind,
+                if name == "click" {
+                    SchemaKind::Protocol
+                } else {
+                    SchemaKind::Id
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn merge_live_table_is_all_or_nothing() {
+        // One bad row late in the table must not keep the good early rows.
+        let mut table = sample_table();
+        table.push(InvokeSpec::new("click", "badly named invoke"));
+        let mut reg = protocol_registry();
+        assert!(reg.merge_live_table(&table).is_err());
+        assert!(
+            reg.get("todo.add").is_none(),
+            "a rejected table merges no rows at all"
+        );
+    }
+
+    #[test]
+    fn merge_live_table_empty_is_a_no_op() {
+        // The file-fallback path: a host without a table merges nothing
+        // and nothing changes — validation is exactly the file's.
+        let mut reg = todo_registry();
+        let before: Vec<String> = reg.iter().map(|schema| schema.name.clone()).collect();
+        assert_eq!(reg.merge_live_table(&[]).expect("empty merges"), 0);
+        let after: Vec<String> = reg.iter().map(|schema| schema.name.clone()).collect();
+        assert_eq!(before, after);
     }
 
     #[test]

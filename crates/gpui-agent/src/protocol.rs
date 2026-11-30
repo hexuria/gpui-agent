@@ -481,6 +481,13 @@ pub enum Op {
     /// Alias `keybinding.list` is accepted on the wire.
     #[serde(alias = "keybinding.list")]
     Keybindings,
+    /// List the host's declared invoke table:
+    /// `{"invokes":[{name,description,effects,idempotent,args}…]}`.
+    ///
+    /// Read-only. Hosts without a table (the default) refuse it with
+    /// `unsupported_op` and omit `invokes` from `hello.features`, so a
+    /// client falls back to schema files exactly as before.
+    Invokes,
     /// Check a node against an [`AssertSpec`]; failure is `assert_failed`.
     Assert {
         /// The predicate to check.
@@ -1029,6 +1036,10 @@ pub const TEXT_PLACEMENT_FEATURE: &str = "text_placement";
 /// `hello.features` capability for reporting caret and selection on
 /// editable nodes and read-backs.
 pub const CARET_SELECTION_FEATURE: &str = "caret_selection";
+
+/// `hello.features` capability for the read-only `invokes` op: the host
+/// publishes a non-empty invoke table (see [`crate::invoke`]).
+pub const INVOKES_FEATURE: &str = "invokes";
 
 /// The `unsupported_op: <feature>` error a host returns for an op it
 /// does not implement.
@@ -1636,6 +1647,7 @@ impl Op {
             Self::Type { placement, .. } if !placement.is_default() => TEXT_PLACEMENT_FEATURE,
             Self::Paste { .. } => "paste",
             Self::System { action, .. } => action.feature(),
+            Self::Invokes => INVOKES_FEATURE,
             _ => return None,
         })
     }

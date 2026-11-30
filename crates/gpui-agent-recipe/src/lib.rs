@@ -44,7 +44,9 @@ pub use recipe::{
     parse_recipe_source, parse_wants, reject_duplicate_keys, validate_recipe,
 };
 pub use registry::{
-    Registry, load_schema_file, protocol_registry, registry_from_schema_paths, todo_registry,
+    Registry, load_schema_file, merge_live_invokes, op_schema_from_invoke, protocol_registry,
+    registry_from_invoke_table, registry_from_schema_paths, schema_file_json_from_invoke_table,
+    todo_registry,
 };
 pub use resolve::{ResolveResult, TokenFill, invoke_args, resolve_intent};
 pub use run::{RunError, RunOptions, ScreenshotCapture, run_plan};
