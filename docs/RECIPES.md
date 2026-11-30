@@ -299,20 +299,25 @@ geometry is unavailable the host's `visible` flag is the fallback. Parameter
 values substituted into `until` are regex-escaped literals.
 
 If a match is already present the step succeeds with zero scrolls and no
-`delivery_status`, because nothing was delivered. Otherwise it
-sends one ordinary `scroll`, waits 50 ms for the app to settle, snapshots again,
-and repeats for at most 60 seconds overall. The host never receives a
-`scroll_until` op, so this runs against any host that already lists ordinary
-`scroll`. `max_steps` is 1 to 50 (default 10; larger values are refused at
-parse). `dx` and `dy` mean the same as in `scroll`; both zero is refused, and a
-repeated `.wants` `--dx`, `--dy` or `--max-steps` flag is refused. In `.wants`,
-put flags before a conventional `--` terminator when the container, target, or
-`until` pattern itself starts with a dash: `scroll_until list --dy 1 -- -row`.
-If the
-container's bounds and subtree do not change for two consecutive scrolls, the
-step stops early with `not_found, container did not move`. These failures use error code `scroll_until_not_found`. At the cap it fails
-with how many scroll steps ran and the last snapshot's revision. A failure after
-scrolling started keeps that count and is `delivery_uncertain`; success carries
+`delivery_status`, because nothing was delivered. Otherwise it sends one
+ordinary `scroll`, polls snapshots for up to 250 ms until the container revision
+or structural signature changes, and repeats for at most 60 seconds overall.
+The 60-second budget is checked after scroll, wait, and snapshot operations, not
+only at the top of the loop. The host never receives a `scroll_until` op, so
+this runs against any host that already lists ordinary `scroll`. `max_steps` is
+1 to 50 (default 10; larger values are refused at parse). `dx` and `dy` mean
+the same as in `scroll`; both zero is refused, and a repeated `.wants` `--dx`,
+`--dy` or `--max-steps` flag is refused. In `.wants`, put flags before a
+conventional `--` terminator when the container, target, or `until` pattern
+itself starts with a dash: `scroll_until list --dy 1 -- -row`.
+
+If the container's bounds and subtree do not change for two consecutive scrolls,
+the step stops early with `not_found, container did not move`. Not-found
+failures use error code `scroll_until_not_found` and `delivered_unverified`:
+every scroll request was answered, but the composite verification goal was not
+met. At the cap the error says how many scroll steps ran and the last snapshot's
+revision. A transport or host failure after scrolling started keeps that count
+and is `delivery_uncertain`. Success after one or more real scrolls carries
 `delivered_verified` and `result.node`, the matched stable id. A later step that
 depends on the scroll step may use `$<step>.node` as a target, text value, or
 `until` pattern; it is filled just before that later step runs. The reference
