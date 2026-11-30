@@ -665,7 +665,6 @@ fn check_scroll_until_budget(
     Ok(())
 }
 
-#[expect(clippy::too_many_lines, reason = "one bounded scrolling state machine")]
 fn scroll_until_step(
     client: &mut AgentClient,
     step: &PlannedStep,
@@ -674,6 +673,7 @@ fn scroll_until_step(
     scroll_until_step_with_budget(client, step, until, MAX_SCROLL_UNTIL_ELAPSED_MS)
 }
 
+#[expect(clippy::too_many_lines, reason = "one bounded scrolling state machine")]
 fn scroll_until_step_with_budget(
     client: &mut AgentClient,
     step: &PlannedStep,
@@ -821,7 +821,12 @@ fn substitute_step_nodes(
     ) {
         match value {
             serde_json::Value::String(text) => {
-                *text = substitute_step_node_refs_in_text(text, nodes, allowed, false);
+                *text = substitute_step_node_refs_in_text(
+                    text,
+                    nodes,
+                    allowed,
+                    StepNodeReplacement::Plain,
+                );
             }
             serde_json::Value::Array(items) => {
                 for item in items {
@@ -864,14 +869,20 @@ fn substitute_step_nodes_in_until(
     nodes: &BTreeMap<String, String>,
     allowed: &BTreeSet<String>,
 ) -> String {
-    substitute_step_node_refs_in_text(input, nodes, allowed, true)
+    substitute_step_node_refs_in_text(input, nodes, allowed, StepNodeReplacement::RegexEscaped)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepNodeReplacement {
+    Plain,
+    RegexEscaped,
 }
 
 fn substitute_step_node_refs_in_text(
     input: &str,
     nodes: &BTreeMap<String, String>,
     allowed: &BTreeSet<String>,
-    regex_escape: bool,
+    replacement: StepNodeReplacement,
 ) -> String {
     if !input.as_bytes().contains(&b'$') {
         return input.to_string();
@@ -883,10 +894,9 @@ fn substitute_step_node_refs_in_text(
             (
                 format!("${step}.node"),
                 format!("${{{step}}}.node"),
-                if regex_escape {
-                    regex_escape_literal(node)
-                } else {
-                    node.clone()
+                match replacement {
+                    StepNodeReplacement::Plain => node.clone(),
+                    StepNodeReplacement::RegexEscaped => regex_escape_literal(node),
                 },
             )
         })
@@ -1399,13 +1409,10 @@ mod tests {
         }
 
         fn dispatch(&mut self, op: &Op) -> Result<gpui_agent::dispatch::DispatchResult, String> {
-            match op {
-                Op::Scroll { .. } => {
-                    self.scrolls
-                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(self.scroll_sleep_ms));
-                }
-                _ => {}
+            if let Op::Scroll { .. } = op {
+                self.scrolls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(self.scroll_sleep_ms));
             }
             Ok(gpui_agent::dispatch::DispatchResult::empty())
         }
