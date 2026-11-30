@@ -374,11 +374,16 @@ the authority. The live row replaces the file row whole — including
 dropping file-only extras the table does not carry (`keywords`,
 `result` hints) — so a stale file can never quietly override the app.
 File rows the table does not name are untouched: a file can extend
-coverage, never contradict it. Two collisions are errors instead
-(`recipe_invalid_schema`): the table repeating a name, or naming a
-schema that is not an invoke at all (an invoke called `click` or
-`todo-input` collides with the protocol op / the stable id — a host
-naming bug; invokes belong in an app-prefixed namespace).
+coverage, never contradict it. Collisions and malformed rows are errors
+instead (`recipe_invalid_schema`): the table repeating a name; a row
+naming any protocol `op` tag — `click`, `press`, `scroll`, `keybinding.list`,
+registered in the schema registry or not, because invoke and protocol
+names share one namespace in every consumer; a row naming a registered
+schema that is not an invoke at all (an invoke called `todo-input`
+collides with the stable id); or a row repeating an argument name (the
+host dispatches first-match while a schema converts last-wins — one
+name cannot mean two arguments). All of them are host naming bugs;
+invokes belong in an app-prefixed namespace.
 
 The merge failing is a hard error, never a silent file fallback: an
 unreachable host, an auth refusal, or a malformed reply is

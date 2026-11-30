@@ -330,7 +330,7 @@ pub(crate) fn tools() -> Vec<Value> {
         ),
         tool(
             "recipe_validate",
-            "Lint a JSON recipe of protocol ops (`.wants` text also accepted). Does not contact the host.",
+            "Lint a JSON recipe of protocol ops (`.wants` text also accepted). Validates against the connected host's live invoke table plus any schema files; a host without a table leaves the files as the only source.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1638,6 +1638,19 @@ mod tests {
                 );
             }
         }
+        // The MCP process is host-connected, so validation reads the live
+        // invoke table: the description must not claim otherwise.
+        let validate = tools()
+            .into_iter()
+            .find(|t| t["name"] == "recipe_validate")
+            .expect("recipe_validate tool");
+        let desc = validate["description"].as_str().unwrap_or("");
+        assert!(
+            !desc
+                .to_ascii_lowercase()
+                .contains("does not contact the host"),
+            "recipe_validate contacts the host for the live table: {desc}"
+        );
     }
 
     #[test]

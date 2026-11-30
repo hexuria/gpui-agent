@@ -1625,7 +1625,9 @@ impl AgentClient {
     /// # Errors
     ///
     /// A transport failure, the host's error on `ok: false` other than
-    /// `unsupported_op`, or a reply whose `invokes` rows do not parse.
+    /// `unsupported_op`, or a successful reply whose `invokes` field is
+    /// absent, `null`, or unparsable — a malformed answer, never the
+    /// empty table a host with nothing to declare refuses the op for.
     pub fn invoke_table(&mut self) -> Result<Vec<crate::invoke::InvokeSpec>, String> {
         match self.gated(Op::Invokes) {
             Ok(resp) => crate::invoke::InvokeSpec::table_from(resp.result.as_ref()),

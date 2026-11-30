@@ -583,10 +583,14 @@ The host drops the blob after its last chunk and holds at most four.
 ## Named commands (`invoke`)
 
 `invoke.name` is an **app-defined** string. The protocol does not
-reserve a vocabulary. A host declares its names once in its invoke
-table (`AgentHost::invokes`); the read-only `invokes` op serves that
-declaration, and the same rows gate argument names and types before
-dispatch. The sample todo host's table:
+reserve a vocabulary on the wire — but invoke and protocol names share
+one namespace in the recipe tooling, so a table row named like a wire
+`op` tag (`click`, `press`, `scroll`, the `keybinding.list` alias, …)
+or repeating an argument name is refused there. App-prefixed names
+(`todo.add`) keep the namespaces apart. A host declares its names once
+in its invoke table (`AgentHost::invokes`); the read-only `invokes` op
+serves that declaration, and the same rows gate argument names and
+types before dispatch. The sample todo host's table:
 
 | Name | Args | Result |
 | --- | --- | --- |

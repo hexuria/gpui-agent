@@ -157,7 +157,10 @@ Four things read that one declaration:
 3. **The schema file, made not written.**
    `gpui_agent_recipe::schema_file_json_from_invoke_table(&table)`
    exports the `{"schemas":[…]}` shape `--schema` reads, so editors and
-   CI keep working with no app running. Pin it with a test that
+   CI keep working with no app running. It is a `Result`: a row naming a
+   protocol op or repeating an argument name is refused rather than
+   written into a file that would misvalidate the invoke it describes.
+   Pin it with a test that
    compares the export against the committed file — a file that drifts
    from the table fails the test, instead of failing your agents. (The
    sample todo host is the proof of why: its `nav.go` was answered in

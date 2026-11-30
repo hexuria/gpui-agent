@@ -1857,12 +1857,22 @@ mod invoke_table_tests {
     fn every_table_entry_has_a_dispatch_arm() {
         // Drift guard: a name in the table but missing from the dispatch
         // match would pass validation and then error `unknown invoke`.
-        let mut store = TodoStore::default();
-        let id = store.add("seed").expect("seed").id;
-        let valid_args: serde_json::Value = serde_json::json!({
-            "title": "x", "id": id, "page": "todos",
-        });
+        // The assertion is a successful dispatch, not the absence of that
+        // one error, so an arm wired to the wrong body — or a fixture too
+        // weak to reach it — fails here too. Every current entry
+        // dispatches cleanly from one seeded store, so classifying
+        // pre-dispatch refusals separately is unnecessary: a new entry
+        // whose handler legitimately refuses this fixture must widen the
+        // fixture (seeded state or `valid_args`), not weaken the
+        // assertion.
         for spec in TodoStore::invoke_table() {
+            // A fresh store per entry: `todo.delete` removing the seed
+            // must not decide whether `todo.toggle` can succeed.
+            let mut store = TodoStore::default();
+            let id = store.add("seed").expect("seed").id;
+            let valid_args: serde_json::Value = serde_json::json!({
+                "title": "x", "id": id, "page": "todos",
+            });
             // Intersect the valid values with the declared argument names.
             let args = serde_json::Value::Object(
                 spec.args
@@ -1875,9 +1885,8 @@ mod invoke_table_tests {
                     .collect(),
             );
             if let Err(err) = store.dispatch(&invoke(&spec.name, args)) {
-                assert!(
-                    !err.starts_with("unknown invoke"),
-                    "`{}` is in the table but has no dispatch arm: {err}",
+                panic!(
+                    "`{}` is in the table but valid args did not dispatch: {err}",
                     spec.name
                 );
             }

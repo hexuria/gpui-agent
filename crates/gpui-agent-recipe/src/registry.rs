@@ -57,14 +57,19 @@ impl Registry {
     /// name are untouched. A stale file can extend the table's coverage
     /// but never contradict it.
     ///
-    /// Two collisions stay errors, because replacing there would corrupt
+    /// Some collisions stay errors, because replacing there would corrupt
     /// something that is not the same invoke at all:
     ///
     /// - the table repeats a name in its own rows;
-    /// - the table names a `Protocol` or `Id` schema (an invoke called
-    ///   `click` or `todo-input`): one registry key cannot describe both,
-    ///   and keeping either silently misvalidates the other. That is a
-    ///   host naming bug — invokes belong in an app-prefixed namespace
+    /// - a row names a protocol op (`click`, `press`, `scroll`, …).
+    ///   Conversion refuses every wire `op` tag — registered here or
+    ///   not — because the names share one namespace in every consumer
+    ///   (see [`op_schema_from_invoke`]);
+    /// - the table names a registered non-invoke schema of another kind
+    ///   (an `Id` schema like `todo-input`, or a file-declared extra
+    ///   `Protocol` row): one registry key cannot describe both, and
+    ///   keeping either silently misvalidates the other. That is a host
+    ///   naming bug — invokes belong in an app-prefixed namespace
     ///   (`todo.add`), and the error says so.
     ///
     /// The merge is all-or-nothing: a rejected table changes nothing.
@@ -76,7 +81,9 @@ impl Registry {
     pub fn merge_live_table(&mut self, table: &[InvokeSpec]) -> Result<usize, RecipeError> {
         let mut converted = Vec::with_capacity(table.len());
         for spec in table {
-            let schema = op_schema_from_invoke(spec);
+            // Conversion itself refuses rows naming a protocol op or
+            // repeating an argument name — see `op_schema_from_invoke`.
+            let schema = op_schema_from_invoke(spec)?;
             schema.validate()?;
             if converted
                 .iter()
@@ -517,14 +524,55 @@ pub fn registry_from_schema_paths(paths: &[PathBuf]) -> Result<Registry, RecipeE
 /// exactly like the table. `verified` is true because the app itself is
 /// the source; result shapes and keywords stay unrepresented (the table
 /// does not carry them), matching what a hand-written file may omit.
-pub fn op_schema_from_invoke(spec: &InvokeSpec) -> OpSchema {
+///
+/// Two table shapes are refused rather than converted:
+///
+/// - a row naming a protocol op (`press`, `scroll`, … — the wire's own
+///   `op` tags, see [`gpui_agent::protocol::PROTOCOL_OP_NAMES`]). Those
+///   names are reserved whether or not this build's registry happens to
+///   carry a row for them: invoke and protocol names share one namespace
+///   in every consumer, and one name cannot describe both. A host doing
+///   this has a naming bug — invokes belong in an app-prefixed namespace.
+/// - a row repeating an argument name. At dispatch the host's check is
+///   first-match, but the `BTreeMap` conversion below is last-wins, so
+///   converting would validate against a different row than the host
+///   dispatches on. A host doing this has a table bug.
+///
+/// # Errors
+///
+/// [`RecipeErrorCode::InvalidSchema`] naming the invoke and the shape
+/// refused.
+pub fn op_schema_from_invoke(spec: &InvokeSpec) -> Result<OpSchema, RecipeError> {
+    if gpui_agent::protocol::is_protocol_op_name(&spec.name) {
+        return Err(err(
+            RecipeErrorCode::InvalidSchema,
+            format!(
+                "live invoke `{}` names the protocol op `{}`; rename the invoke into the app's own namespace (e.g. `app.{}`) — one name cannot describe both",
+                spec.name, spec.name, spec.name
+            ),
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for arg in &spec.args {
+        if !seen.insert(arg.name.as_str()) {
+            return Err(err(
+                RecipeErrorCode::InvalidSchema,
+                format!(
+                    "live invoke `{}` repeats the arg `{}`; the host dispatches first-match but a schema converts last-wins — one name cannot mean two arguments",
+                    spec.name, arg.name
+                ),
+            ));
+        }
+    }
     let effects = spec
         .effects
         .iter()
         .map(|effect| match effect {
             InvokeEffect::Read => Effect::Read,
-            InvokeEffect::Write => Effect::Write,
             InvokeEffect::Exit => Effect::Exit,
+            // Write — and any effect this build does not know yet — is
+            // not read-only: fail closed, like an empty effects list.
+            _ => Effect::Write,
         })
         .collect();
     let args: BTreeMap<String, ArgSchema> = spec
@@ -540,7 +588,7 @@ pub fn op_schema_from_invoke(spec: &InvokeSpec) -> OpSchema {
             )
         })
         .collect();
-    OpSchema {
+    Ok(OpSchema {
         name: spec.name.clone(),
         kind: SchemaKind::Invoke,
         description: spec.description.clone(),
@@ -556,7 +604,7 @@ pub fn op_schema_from_invoke(spec: &InvokeSpec) -> OpSchema {
         args: Some(args),
         result: None,
         keywords: Vec::new(),
-    }
+    })
 }
 
 /// Convert a host invoke table into a registry of `Invoke` schemas.
@@ -565,7 +613,9 @@ pub fn op_schema_from_invoke(spec: &InvokeSpec) -> OpSchema {
 /// a merge error, and the generated file must not hide them either.
 ///
 /// # Errors
-/// [`RecipeErrorCode::InvalidSchema`] on a duplicate or invalid row.
+/// [`RecipeErrorCode::InvalidSchema`] on a duplicate or invalid row, or
+/// on a row conversion refuses (a protocol op's name, a repeated
+/// argument — see [`op_schema_from_invoke`]).
 pub fn registry_from_invoke_table(table: &[InvokeSpec]) -> Result<Registry, RecipeError> {
     let mut reg = Registry::new();
     for spec in table {
@@ -575,7 +625,7 @@ pub fn registry_from_invoke_table(table: &[InvokeSpec]) -> Result<Registry, Reci
                 format!("duplicate schema `{}`", spec.name),
             ));
         }
-        reg.insert(op_schema_from_invoke(spec))?;
+        reg.insert(op_schema_from_invoke(spec)?)?;
     }
     Ok(reg)
 }
@@ -618,18 +668,26 @@ pub fn merge_live_invokes(
 /// copy in step. Merging the result with [`protocol_registry`] is the
 /// caller's job, exactly as with a loaded file.
 ///
+/// # Errors
+///
+/// [`RecipeErrorCode::InvalidSchema`] on a row conversion refuses (a
+/// protocol op's name, a repeated argument — see
+/// [`op_schema_from_invoke`]): exporting it would write a file that
+/// misvalidates the very invoke it describes.
+///
 /// # Panics
 ///
 /// Never in practice — [`crate::OpSchema`] always serializes — but the
 /// conversion uses `expect` rather than a lossy fallback.
-pub fn schema_file_json_from_invoke_table(table: &[InvokeSpec]) -> serde_json::Value {
-    let schemas: Vec<serde_json::Value> = table
-        .iter()
-        .map(|spec| {
-            serde_json::to_value(op_schema_from_invoke(spec)).expect("OpSchema always serializes")
-        })
-        .collect();
-    json!({ "schemas": schemas })
+pub fn schema_file_json_from_invoke_table(
+    table: &[InvokeSpec],
+) -> Result<serde_json::Value, RecipeError> {
+    let mut schemas = Vec::with_capacity(table.len());
+    for spec in table {
+        schemas
+            .push(serde_json::to_value(op_schema_from_invoke(spec)?).expect("OpSchema serializes"));
+    }
+    Ok(json!({ "schemas": schemas }))
 }
 
 #[cfg(test)]
@@ -650,7 +708,7 @@ mod tests {
 
     #[test]
     fn op_schema_from_invoke_maps_every_declared_field() {
-        let schema = op_schema_from_invoke(&sample_table()[0]);
+        let schema = op_schema_from_invoke(&sample_table()[0]).expect("valid row converts");
         assert_eq!(schema.name, "todo.add");
         assert_eq!(schema.kind, SchemaKind::Invoke);
         assert_eq!(schema.description, "Create a todo item from a title.");
@@ -667,7 +725,7 @@ mod tests {
 
     #[test]
     fn op_schema_from_invoke_closes_zero_arg_invokes() {
-        let schema = op_schema_from_invoke(&sample_table()[1]);
+        let schema = op_schema_from_invoke(&sample_table()[1]).expect("valid row converts");
         assert_eq!(schema.effects, vec![Effect::Read]);
         assert!(schema.idempotent);
         assert_eq!(schema.required.len(), 0);
@@ -678,7 +736,8 @@ mod tests {
 
     #[test]
     fn schema_file_json_roundtrips_through_load_schema_file() {
-        let json = schema_file_json_from_invoke_table(&sample_table());
+        let json =
+            schema_file_json_from_invoke_table(&sample_table()).expect("valid table exports");
         let path = std::env::temp_dir().join(format!(
             "gpui-agent-exported-schema-{}.json",
             std::process::id()
@@ -872,6 +931,89 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn live_table_refuses_protocol_op_names_the_registry_does_not_register() {
+        // `press`, `scroll` and friends are wire ops without a row in
+        // `protocol_registry`: the collision protection must come from
+        // the wire's own op list, not from registration — an invoke
+        // called `press` would otherwise merge cleanly and shadow (or
+        // be shadowed by) the protocol op in every consumer.
+        for name in [
+            "press",
+            "scroll",
+            "events",
+            "system",
+            "paste",
+            "viewport",
+            "hover",
+            "drag",
+            "swipe",
+            "long_press",
+            "pinch",
+            "blob",
+        ] {
+            assert!(
+                protocol_registry().get(name).is_none(),
+                "{name}: the fixture premise — unregistered but reserved"
+            );
+            // A valid row ahead of the bad one, so the all-or-nothing
+            // property is exercised, not just the refusal.
+            let table = vec![
+                InvokeSpec::new("demo.ok", "a well-named invoke"),
+                InvokeSpec::new(name, "badly named invoke"),
+            ];
+
+            let mut reg = protocol_registry();
+            let err = reg.merge_live_table(&table).unwrap_err();
+            assert_eq!(err.code, RecipeErrorCode::InvalidSchema, "{name}");
+            let text = err.to_string();
+            assert!(text.contains(&format!("`{name}`")), "{name}: {text}");
+            assert!(text.contains("protocol op"), "{name}: {text}");
+            assert!(
+                reg.get("demo.ok").is_none() && reg.get(name).is_none(),
+                "{name}: a rejected table merges nothing"
+            );
+
+            let err = registry_from_invoke_table(&table).unwrap_err();
+            assert_eq!(err.code, RecipeErrorCode::InvalidSchema, "{name}");
+            assert!(
+                schema_file_json_from_invoke_table(&table).is_err(),
+                "{name}: the export path refuses too"
+            );
+        }
+        // The wire alias is reserved exactly like the canonical tags.
+        let table = vec![InvokeSpec::new("keybinding.list", "badly named invoke")];
+        assert!(registry_from_invoke_table(&table).is_err());
+    }
+
+    #[test]
+    fn live_table_refuses_repeated_argument_names() {
+        // The runtime check is first-match (`InvokeSpec::arg` finds the
+        // first row) but the schema conversion keys args in a BTreeMap —
+        // last-wins. A table row repeating a name would validate against
+        // one argument while the host dispatches on the other, so every
+        // conversion/export path refuses it instead of picking a winner.
+        let spec = InvokeSpec::new("todo.add", "Create a todo item from a title.")
+            .with_arg(InvokeArg::required("title", InvokeArgType::String))
+            .with_arg(InvokeArg::optional("title", InvokeArgType::Integer));
+        let err = op_schema_from_invoke(&spec).unwrap_err();
+        assert_eq!(err.code, RecipeErrorCode::InvalidSchema);
+        let text = err.to_string();
+        assert!(text.contains("repeats the arg `title`"), "{text}");
+        assert!(text.contains("`todo.add`"), "{text}");
+
+        // A valid row ahead of the bad one: the refusal is all-or-nothing.
+        let table = vec![InvokeSpec::new("demo.ok", "a well-named invoke"), spec];
+        let mut reg = protocol_registry();
+        assert!(reg.merge_live_table(&table).is_err());
+        assert!(
+            reg.get("demo.ok").is_none(),
+            "a rejected table merges nothing"
+        );
+        assert!(registry_from_invoke_table(&table).is_err());
+        assert!(schema_file_json_from_invoke_table(&table).is_err());
     }
 
     #[test]

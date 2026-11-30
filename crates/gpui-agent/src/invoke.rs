@@ -22,12 +22,15 @@ pub use crate::protocol::INVOKES_FEATURE;
 /// The mirror of `gpui-agent-recipe`'s `Effect` (same `snake_case` wire
 /// spellings) so a table exports losslessly; the conversion lives in the
 /// recipe crate, never the other way.
+///
+/// `#[non_exhaustive]` — the workspace convention for exported enums in
+/// library crates, and the honest shape here: the wire may learn new
+/// effects, and a downstream match must not break when it does.
+/// Consumers treat a variant they do not know as Write (fail closed,
+/// exactly like an empty effects list).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "adding #[non_exhaustive] would break 0.3.0 callers' exhaustive matches"
-)]
+#[non_exhaustive]
 pub enum InvokeEffect {
     /// Observation only.
     Read,
@@ -54,12 +57,13 @@ impl InvokeEffect {
 /// accepts (`string`, `number`, `integer`, `bool`, `object`, `array`);
 /// `Any` opts out of type checking and exports as `any`, which the
 /// recipe layer passes through as it does every unknown type.
+///
+/// `#[non_exhaustive]` — the workspace convention for exported enums in
+/// library crates: the wire may learn new argument types, and a
+/// downstream match must not break when it does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[expect(
-    clippy::exhaustive_enums,
-    reason = "adding #[non_exhaustive] would break 0.3.0 callers' exhaustive matches"
-)]
+#[non_exhaustive]
 pub enum InvokeArgType {
     /// A JSON string.
     String,
@@ -106,7 +110,12 @@ impl InvokeArgType {
 }
 
 /// One argument an invoke accepts.
+///
+/// `#[non_exhaustive]` so later additive metadata (an argument
+/// description, a default) is a minor release, not a breaking one;
+/// construct it with [`Self::required`] / [`Self::optional`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct InvokeArg {
     /// The argument name (`title`, `id`).
     pub name: String,
@@ -148,7 +157,12 @@ impl InvokeArg {
 /// What it deliberately is not: aliases and refused names have no
 /// representation yet (the demo table has neither), and result shapes
 /// stay documentation in the recipe layer, not metadata here.
+///
+/// `#[non_exhaustive]` so those additions — aliases, refused names —
+/// land as a minor release rather than a breaking one; construct it
+/// with [`InvokeSpec::new`] and the `with_*` builders.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct InvokeSpec {
     /// Stable invoke name (`todo.add`) — the `name` of an `invoke` op.
     pub name: String,
@@ -162,6 +176,9 @@ pub struct InvokeSpec {
     /// Every argument the invoke accepts, in declaration order. The
     /// list is closed: [`Self::check_args`] refuses names it does not
     /// hold, so a typo never reaches the handler as a silent no-op.
+    /// Names must be unique — [`Self::arg`] is first-match here while
+    /// the recipe layer's schema conversion keys them in a map, so a
+    /// repeated name cannot round-trip and is refused there.
     pub args: Vec<InvokeArg>,
 }
 
@@ -253,16 +270,24 @@ impl InvokeSpec {
         Ok(())
     }
 
-    /// Parse the `invokes` op's `result` payload into a table
-    /// (`null`/absent `invokes` field → empty). Shared so the envelope
-    /// is parsed once, wherever it is read.
+    /// Parse the `invokes` op's `result` payload into a table. Shared so
+    /// the envelope is parsed once, wherever it is read.
+    ///
+    /// The field must be **present**: a host with an empty table refuses
+    /// the op with `unsupported_op` rather than answering it, so a
+    /// successful reply always carries `invokes` — an absent or `null`
+    /// one is a malformed reply, not an empty table, and reading it as
+    /// empty would mask the host bug behind the schema-file fallback.
+    /// (A present empty array still parses as empty: the host said so.)
     ///
     /// # Errors
     ///
-    /// A present-but-unparsable `invokes` field.
+    /// An absent, `null`, or unparsable `invokes` field.
     pub fn table_from(result: Option<&serde_json::Value>) -> Result<Vec<Self>, String> {
         match result.and_then(|r| r.get("invokes")).cloned() {
-            None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+            None | Some(serde_json::Value::Null) => {
+                Err("bad invokes response: a successful reply carries an `invokes` field".into())
+            }
             Some(value) => {
                 serde_json::from_value(value).map_err(|err| format!("bad invokes response: {err}"))
             }
@@ -335,12 +360,41 @@ mod tests {
         assert_eq!(json["invokes"][1]["idempotent"], true);
         let parsed = InvokeSpec::table_from(Some(&json)).unwrap();
         assert_eq!(parsed, table());
-        assert_eq!(InvokeSpec::table_from(None).unwrap(), vec![]);
+        // A present empty array is the host's own statement, not a
+        // missing field — it parses as empty.
         assert_eq!(
-            InvokeSpec::table_from(Some(&serde_json::json!({"other": 1}))).unwrap(),
+            InvokeSpec::table_from(Some(&serde_json::json!({"invokes": []}))).unwrap(),
             vec![]
         );
-        assert!(InvokeSpec::table_from(Some(&serde_json::json!({"invokes": 42}))).is_err());
+    }
+
+    #[test]
+    fn table_from_refuses_absent_null_and_non_array_invokes() {
+        // A host with an empty table refuses the op, so a successful
+        // reply always carries the field: anything missing it is a
+        // malformed reply, never an empty table.
+        for result in [
+            serde_json::json!({"invokes": null}),
+            serde_json::json!({"other": 1}),
+            serde_json::json!({}),
+        ] {
+            let err = InvokeSpec::table_from(Some(&result)).unwrap_err();
+            assert!(err.contains("invokes"), "{err} must name the missing field");
+        }
+        // No `result` payload at all is the same malformed shape.
+        assert!(InvokeSpec::table_from(None).is_err());
+        // Present but not an array of rows.
+        for result in [
+            serde_json::json!({"invokes": 42}),
+            serde_json::json!({"invokes": "todo.add"}),
+            serde_json::json!({"invokes": {"todo.add": {}}}),
+            serde_json::json!({"invokes": [{"name": 1}]}),
+        ] {
+            assert!(
+                InvokeSpec::table_from(Some(&result)).is_err(),
+                "{result} must not parse as a table"
+            );
+        }
     }
 
     #[test]

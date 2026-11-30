@@ -617,3 +617,59 @@ fn dispatcher_hello_advertises_assert_states() {
     let features = client.features().expect("features");
     assert!(features.iter().any(|feature| feature == "assert_states"));
 }
+
+/// A loopback host listing the `invokes` feature whose successful
+/// `invokes` reply carries `result` verbatim.
+fn serve_one_invokes_reply(result: serde_json::Value) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        let (mut writer, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(writer.try_clone().unwrap());
+        let request = read_request(&mut reader);
+        assert_eq!(request["op"], "hello", "the client negotiates first");
+        respond(&mut writer, &request, Some(hello(&["invokes"])));
+        let request = read_request(&mut reader);
+        assert_eq!(
+            request["op"], "invokes",
+            "a gated invokes read follows the hello"
+        );
+        let mut response = Response::ok(request["id"].as_str().unwrap());
+        response.result = Some(result);
+        serde_json::to_writer(&mut writer, &response).unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer.flush().unwrap();
+    });
+    addr
+}
+
+#[test]
+fn invoke_table_errors_on_successful_replies_without_invokes_rows() {
+    // A host with an empty table refuses the op; a successful reply
+    // always carries the field. Absent, null, and non-array shapes are
+    // malformed answers and must never read as the empty table that
+    // falls back to schema files.
+    for result in [
+        serde_json::json!({"other": 1}),
+        serde_json::json!({"invokes": null}),
+        serde_json::json!({"invokes": 42}),
+        serde_json::json!({"invokes": [{"name": 1}]}),
+    ] {
+        let addr = serve_one_invokes_reply(result.clone());
+        let mut client = AgentClient::connect(addr).with_timeout(Duration::from_secs(2));
+        let error = client.invoke_table().unwrap_err();
+        assert!(
+            error.starts_with("bad invokes response"),
+            "{result} → {error}"
+        );
+    }
+}
+
+#[test]
+fn invoke_table_reads_a_present_empty_array_as_empty() {
+    // Presence is the contract: the host explicitly said its table is
+    // empty (a conforming host refuses instead, but the data is its own).
+    let addr = serve_one_invokes_reply(serde_json::json!({"invokes": []}));
+    let mut client = AgentClient::connect(addr).with_timeout(Duration::from_secs(2));
+    assert_eq!(client.invoke_table().unwrap(), vec![]);
+}

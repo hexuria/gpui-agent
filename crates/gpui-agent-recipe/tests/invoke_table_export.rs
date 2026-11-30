@@ -34,7 +34,7 @@ fn exported_rows_match_the_handwritten_file_where_it_names_them() {
             // allowed to know more than the hand-written copy.
             continue;
         };
-        let exported = op_schema_from_invoke(&spec);
+        let exported = op_schema_from_invoke(&spec).expect("todo table rows convert");
         assert_eq!(exported.name, file_row.name, "{}", spec.name);
         assert_eq!(exported.kind, file_row.kind, "{}", spec.name);
         assert_eq!(exported.description, file_row.description, "{}", spec.name);
@@ -48,7 +48,7 @@ fn exported_rows_match_the_handwritten_file_where_it_names_them() {
 #[test]
 fn exported_file_covers_every_invoke_the_host_answers() {
     let table = TodoStore::invoke_table();
-    let json = schema_file_json_from_invoke_table(&table);
+    let json = schema_file_json_from_invoke_table(&table).expect("the todo table exports");
     let rows = json["schemas"].as_array().expect("schemas array");
     let names: Vec<&str> = rows
         .iter()

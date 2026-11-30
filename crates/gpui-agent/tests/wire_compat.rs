@@ -26,8 +26,9 @@ fn invokes_request_bytes_are_pinned() {
 }
 
 /// The `invokes` reply rides the additive `result` payload like
-/// `keybindings` does: `{"invokes":[…]}` with self-describing rows, and
-/// the client parse helper tolerates a host that omits it.
+/// `keybindings` does: `{"invokes":[…]}` with self-describing rows. A
+/// successful reply without the field is malformed — a host with an
+/// empty table refuses the op instead — never an empty table.
 #[test]
 fn invokes_response_shape_is_pinned() {
     use gpui_agent::invoke::{InvokeArg, InvokeArgType, InvokeEffect, InvokeSpec};
@@ -51,9 +52,10 @@ fn invokes_response_shape_is_pinned() {
     );
     let parsed = InvokeSpec::table_from(resp.result.as_ref()).unwrap();
     assert_eq!(parsed, table);
-    // A host that predates the op answers unsupported_op; an empty table
-    // parses as empty, never as a parse failure.
-    assert_eq!(InvokeSpec::table_from(None).unwrap(), vec![]);
+    // A host that predates the op answers unsupported_op (the client maps
+    // that refusal to the empty table); a successful reply missing the
+    // field is malformed instead.
+    assert!(InvokeSpec::table_from(None).is_err());
 }
 
 #[test]
