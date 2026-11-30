@@ -156,8 +156,11 @@ That schema round-trips over `invokes` and into the exported schema file.
 `gpui-agent-recipe` compiles it when the schema row loads and validates
 recipe values with it. It is still not applied by the live pre-dispatch
 gate: deep/runtime validation is recipe-side before send or app-side in
-your handler. Use self-contained schemas; the recipe validator disables
-network/file `$ref` retrieval, though internal `#/…` references work.
+your handler. Use self-contained schemas; the recipe validator builds
+offline (network/file `$ref`s fail to compile, though internal `#/…`
+references work) and bounds regex backtracking, so a hostile `pattern`
+errors rather than stalls validation. `"schema": null` is rejected on
+the wire — leave the key out for an argument without one.
 
 Four things read that one declaration:
 

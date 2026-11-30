@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -103,7 +104,11 @@ pub enum Effect {
 /// longer stand in the way. Deep validation stays client-side here or
 /// app-side in the invoke handler; the live host gate in `gpui-agent`
 /// never applies it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Equality is the declared metadata only — `ty`, `required`, `schema`.
+/// The compiled-validator cache is derived from `schema` and ignored,
+/// so a schema cloned out of a registry still equals its file twin.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ArgSchema {
@@ -115,12 +120,62 @@ pub struct ArgSchema {
     #[serde(default)]
     pub required: bool,
     /// Standard JSON Schema for the argument's value. Object and boolean
-    /// schemas are both valid; external references compile only when the
-    /// validator build can resolve them (this crate disables network and
-    /// file retrieval, so self-contained schemas are the portable form).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// schemas are both valid; an explicit `null` is neither and is
+    /// rejected — leave the key out instead. External references fail to
+    /// compile: the validator is built offline, so self-contained
+    /// schemas are the portable form.
+    #[serde(
+        default,
+        deserialize_with = "embedded_schema",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub schema: Option<serde_json::Value>,
+    /// The compiled form of `schema`, populated when the schema enters a
+    /// [`Registry`](crate::registry::Registry) or is converted from a
+    /// live invoke table, so recipe validation does not recompile per
+    /// step. Derived from `schema` with the same offline/bounded options
+    /// as [`compile_embedded_schema`]; serde never sees it, equality
+    /// ignores it, and a hand-built schema that never entered a registry
+    /// simply compiles at check time instead.
+    #[serde(skip)]
+    pub(crate) compiled: Option<(serde_json::Value, Arc<jsonschema::Validator>)>,
 }
+
+/// `schema` when the file writes it: a JSON Schema, never `null`. Left
+/// out, the field's default (`None`) applies and this is not called.
+fn embedded_schema<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Err(serde::de::Error::custom(
+            "schema must be a JSON Schema (object or boolean), not null — leave the key out instead",
+        ));
+    }
+    Ok(Some(value))
+}
+
+impl std::fmt::Debug for ArgSchema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The compiled validator is a derived cache; dumping its compiled
+        // node tree would bury the metadata the debug output is for.
+        f.debug_struct("ArgSchema")
+            .field("ty", &self.ty)
+            .field("required", &self.required)
+            .field("schema", &self.schema)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for ArgSchema {
+    fn eq(&self, other: &Self) -> bool {
+        // The cache is derived from `schema`, so it carries no equality
+        // meaning of its own.
+        self.ty == other.ty && self.required == other.required && self.schema == other.schema
+    }
+}
+
+impl Eq for ArgSchema {}
 
 impl ArgSchema {
     /// An optional arg of wire type `ty`.
@@ -129,6 +184,7 @@ impl ArgSchema {
             ty: ty.into(),
             required: false,
             schema: None,
+            compiled: None,
         }
     }
 
@@ -136,7 +192,29 @@ impl ArgSchema {
     #[must_use]
     pub fn with_schema(mut self, schema: serde_json::Value) -> Self {
         self.schema = Some(schema);
+        self.compiled = None;
         self
+    }
+
+    /// Compile `schema` into the cache, proving it compiles. No-op when
+    /// the arg carries no embedded schema; recompiles unconditionally,
+    /// so a cache can never lag the `schema` it was derived from.
+    pub(crate) fn compile_cache(&mut self) -> Result<(), jsonschema::ValidationError<'static>> {
+        self.compiled = match &self.schema {
+            Some(schema) => Some((schema.clone(), Arc::new(compile_embedded_schema(schema)?))),
+            None => None,
+        };
+        Ok(())
+    }
+
+    /// The cached validator when it was compiled from the exact current
+    /// `schema` value. `schema` is public metadata, so a caller can clone
+    /// a registered row and mutate it; a cache that does not match the
+    /// current value must be ignored, never trusted.
+    pub(crate) fn compiled_validator(&self) -> Option<&Arc<jsonschema::Validator>> {
+        let schema = self.schema.as_ref()?;
+        let (compiled_from, validator) = self.compiled.as_ref()?;
+        (compiled_from == schema).then_some(validator)
     }
 }
 
@@ -150,15 +228,44 @@ pub(crate) const SUPPORTED_ARG_TYPES: &[&str] = &[
     "string", "number", "integer", "bool", "boolean", "object", "array", "any",
 ];
 
+/// Backtracking steps one embedded `pattern`/`patternProperties` match
+/// may take before the match is undecided (and validation errors when
+/// the outcome depends on it). JSON Schema patterns are full regexes on
+/// the `fancy-regex` engine, so without a bound a hostile pattern with
+/// nested quantifiers backtracks exponentially in the input length.
+/// 10k steps is far beyond what a legitimate input-validation pattern
+/// needs and small enough that even a pathological match is noise, not
+/// a denial of service.
+pub(crate) const EMBEDDED_PATTERN_BACKTRACK_LIMIT: usize = 10_000;
+
+/// Approximate compiled-size budget, in bytes, for one embedded pattern.
+/// Generous on purpose: legitimate patterns compile to a few hundred
+/// bytes, so a megabyte of compiled regex admits every reasonable schema
+/// while a hostile pattern cannot compile to unbounded memory.
+pub(crate) const EMBEDDED_PATTERN_SIZE_LIMIT: usize = 1024 * 1024;
+
 /// Compile `schema` once to prove it is a JSON Schema this build can use.
 ///
-/// Network/file retrieval is disabled in the `jsonschema` dependency, so
-/// self-contained schemas compile and external references fail closed
-/// instead of becoming a runtime IO path.
+/// The build is explicitly offline and pattern-bounded, independent of
+/// how cargo feature unification resolves `jsonschema` features across
+/// the workspace: `offline()` overrides the retriever even if another
+/// crate enables `resolve-http`/`resolve-file`, so self-contained
+/// schemas compile and external references fail closed instead of
+/// becoming a runtime network/file IO path. Bounded fancy-regex options
+/// keep hostile `pattern`s from backtracking or compiling unbounded —
+/// the dependency's own defaults (1M backtrack steps, engine size
+/// limits) are a ceiling, not a budget an invoke schema should spend.
 pub(crate) fn compile_embedded_schema(
     schema: &serde_json::Value,
 ) -> Result<jsonschema::Validator, jsonschema::ValidationError<'static>> {
-    jsonschema::validator_for(schema)
+    jsonschema::options()
+        .offline()
+        .with_pattern_options(
+            jsonschema::PatternOptions::fancy_regex()
+                .backtrack_limit(EMBEDDED_PATTERN_BACKTRACK_LIMIT)
+                .size_limit(EMBEDDED_PATTERN_SIZE_LIMIT),
+        )
+        .build(schema)
 }
 
 pub(crate) fn invalid_embedded_schema(
@@ -376,12 +483,132 @@ mod tests {
         })))
         .validate()
         .expect("internal JSON pointers compile");
-        let err = schema_with_arg(ArgSchema::new("any").with_schema(serde_json::json!({
-            "$ref": "https://example.com/schema.json",
-        })))
-        .validate()
+        // The build is explicitly offline, so no `$ref` becomes a network
+        // or file read — regardless of how feature unification resolves
+        // jsonschema's resolve-http/resolve-file features.
+        for reference in [
+            "https://example.com/schema.json",
+            "http://example.com/schema.json",
+            "file:///etc/passwd",
+            "file:///tmp/schema.json",
+        ] {
+            let err = schema_with_arg(ArgSchema::new("any").with_schema(serde_json::json!({
+                "$ref": reference,
+            })))
+            .validate()
+            .unwrap_err();
+            assert_eq!(err.code, RecipeErrorCode::InvalidSchema, "{reference}");
+            assert!(
+                err.to_string().contains("invalid embedded JSON Schema"),
+                "{reference}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_null_embedded_schema_is_rejected_while_absent_stays_none() {
+        // Absent: `schema` stays `None` and no `schema` key materializes
+        // in the serialized shape.
+        let arg: ArgSchema =
+            serde_json::from_value(serde_json::json!({"type": "string"})).expect("absent parses");
+        assert_eq!(arg.schema, None);
+        assert!(
+            !serde_json::to_value(&arg)
+                .expect("serializes")
+                .as_object()
+                .expect("object")
+                .contains_key("schema"),
+            "an absent schema must not materialize"
+        );
+
+        // Explicit null is not a schema and not the absent spelling:
+        // refuse it rather than silently reading it as `None`.
+        let err = serde_json::from_value::<ArgSchema>(serde_json::json!({
+            "type": "string",
+            "schema": null,
+        }))
         .unwrap_err();
-        assert_eq!(err.code, RecipeErrorCode::InvalidSchema);
+        assert!(err.to_string().contains("not null"), "{err}");
+
+        // Boolean schemas remain valid JSON Schemas.
+        for value in [serde_json::json!(true), serde_json::json!(false)] {
+            let arg: ArgSchema = serde_json::from_value(serde_json::json!({
+                "type": "string",
+                "schema": value,
+            }))
+            .expect("boolean schemas parse");
+            assert_eq!(arg.schema, Some(value));
+        }
+    }
+
+    #[test]
+    fn equality_ignores_the_compiled_cache() {
+        let mut cached =
+            ArgSchema::new("string").with_schema(serde_json::json!({"type": "string"}));
+        let uncached = cached.clone();
+        assert_eq!(cached, uncached);
+        cached.compile_cache().expect("schema compiles");
+        assert!(cached.compiled.is_some());
+        assert!(uncached.compiled.is_none());
+        // The cache is derived from `schema`: it is not part of equality.
+        assert_eq!(cached, uncached);
+        assert_eq!(uncached, cached);
+    }
+
+    #[test]
+    fn compile_cache_recompiles_the_current_schema_value() {
+        let mut arg = ArgSchema::new("string").with_schema(serde_json::json!({"type": "string"}));
+        arg.compile_cache().expect("compiles");
+        arg.schema = Some(serde_json::json!({"type": "integer"}));
+        arg.compile_cache().expect("recompiles");
+        let validator = arg.compiled_validator().expect("cache populated");
+        assert!(validator.is_valid(&serde_json::json!(1)));
+        assert!(!validator.is_valid(&serde_json::json!("x")));
+    }
+
+    #[test]
+    fn a_cache_compiled_from_another_schema_value_is_not_trusted() {
+        let mut arg = ArgSchema::new("string").with_schema(serde_json::json!({"type": "string"}));
+        arg.compile_cache().expect("compiles");
+        assert!(arg.compiled_validator().is_some());
+        // `schema` is public metadata. If a caller mutates it without
+        // recompiling, the cache no longer proves anything about it.
+        arg.schema = Some(serde_json::json!({"type": "integer"}));
+        assert!(
+            arg.compiled_validator().is_none(),
+            "the stale cache must be ignored until compile_cache runs again"
+        );
+        arg.compile_cache().expect("recompiles");
+        assert!(arg.compiled_validator().is_some());
+
+        arg.schema = None;
+        arg.compile_cache().expect("clearing compiles clean");
+        assert!(arg.compiled.is_none());
+    }
+
+    #[test]
+    fn hostile_patterns_are_backtrack_bounded() {
+        // `(a|aa)+\1` backtracks exponentially in the input length on a
+        // non-matching tail: the backreference cannot be delegated to the
+        // linear-time engine, so without a bound the match explores every
+        // a/aa partition. Compile-time succeeds — the pattern is valid —
+        // but the match must error, not explore.
+        let validator = compile_embedded_schema(&serde_json::json!({
+            "type": "string",
+            "pattern": r"^(a|aa)+\1$",
+        }))
+        .expect("hostile pattern is a valid schema");
+        let hostile = serde_json::json!(format!("{}b", "a".repeat(35)));
+        let err = validator.validate(&hostile).unwrap_err();
+        assert!(
+            err.to_string().contains("backtrack"),
+            "the bounded engine must report the tripped limit: {err}"
+        );
+        // …while an input that matches still validates: the bound only
+        // cuts off pathological exploration.
+        validator
+            .validate(&serde_json::json!("aa"))
+            .expect("a matching input still validates");
     }
 
     #[test]

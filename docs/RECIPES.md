@@ -429,14 +429,19 @@ authenticated session.
   conversion). Unknown spellings are schema errors, not silent pass-throughs;
 - when an arg carries optional `"schema": …`, the value also validates
   against that standard JSON Schema. The schema is compiled when the
-  schema row is validated/loaded, so a malformed embedded schema (or an
-  external `$ref` this retrieval-disabled build cannot resolve) is
-  `recipe_invalid_schema`; boolean schemas are valid. Value violations
-  are `recipe_invalid_args`. A value containing a `$param` anywhere
-  nested skips deep validation until binding and is validated after it;
-  nested substitutions remain strings because there is no speculative
-  deep coercion. An optional absent placeholder is still omitted at any
-  object depth before validation.
+  schema row is validated/loaded — offline and with bounded regex
+  backtracking, so an external `http`/`file` `$ref` is
+  `recipe_invalid_schema` rather than a network or file read, and a
+  hostile `pattern` errors instead of backtracking unbounded. Boolean
+  schemas are valid; `"schema": null` is not a schema and is refused —
+  leave the key out instead. Value violations are `recipe_invalid_args`.
+  A value containing a `$param` anywhere nested skips deep validation
+  until binding and is validated after it; nested substitutions remain
+  strings because there is no speculative deep coercion. A value
+  containing a `$<step>.node` reference, in either spelling, skips deep
+  validation entirely: the reference is bound only when the referenced
+  step has run, after every validation pass. An optional absent
+  placeholder is still omitted at any object depth before validation.
 
 Argument-spec objects are closed: keys other than `type`, `required`,
 and `schema` fail schema load. In particular `items` and `properties`

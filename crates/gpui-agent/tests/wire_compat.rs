@@ -80,6 +80,38 @@ fn invokes_response_embedded_schema_is_additive_and_lossless() {
     assert_eq!(parsed, table);
 }
 
+/// `"schema": null` is not the absent spelling and not a JSON Schema:
+/// the wire refuses it rather than reading it as `None`. A row that
+/// leaves the key out keeps parsing to `None`.
+#[test]
+fn invokes_response_explicit_null_schema_is_refused() {
+    use gpui_agent::invoke::InvokeSpec;
+
+    let err = InvokeSpec::table_from(Some(&serde_json::json!({
+        "invokes": [{
+            "name": "x.save",
+            "description": "Save rows.",
+            "effects": [],
+            "idempotent": false,
+            "args": [{"name": "rows", "type": "array", "required": true, "schema": null}],
+        }],
+    })))
+    .unwrap_err();
+    assert!(err.contains("bad invokes response"), "{err}");
+
+    let parsed = InvokeSpec::table_from(Some(&serde_json::json!({
+        "invokes": [{
+            "name": "x.save",
+            "description": "Save rows.",
+            "effects": [],
+            "idempotent": false,
+            "args": [{"name": "rows", "type": "array", "required": true}],
+        }],
+    })))
+    .expect("absent schema parses");
+    assert_eq!(parsed[0].args[0].schema, None);
+}
+
 #[test]
 fn request_bytes_are_pinned() {
     let cases: [(Op, &str); 20] = [

@@ -1326,7 +1326,10 @@ pub fn lint_recipe(recipe: &Recipe, registry: &Registry) -> Vec<RecipeError> {
 /// at bind time. A value containing a `$placeholder` anywhere nested keeps
 /// its top-level type check but skips deep validation until binding.
 /// Nested placeholders are never deep-coerced: they remain strings after
-/// substitution unless the app interprets them itself.
+/// substitution unless the app interprets them itself. A value containing
+/// a `$step.node` reference — either spelling — skips deep validation in
+/// both passes: the runner binds references only once the referenced step
+/// has executed, after every validation pass.
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "one flag: whether params are already bound"
@@ -1416,12 +1419,32 @@ pub(crate) fn check_invoke_args(
             continue;
         }
         if let Some(embedded) = &spec.schema {
-            let validator = compile_embedded_schema(embedded).map_err(|error| {
-                format!(
-                    "invoke `{}` arg `{name}` has an invalid embedded JSON Schema: {error}",
-                    schema.name
-                )
-            })?;
+            // A `$step.node` reference is runtime-dynamic in both
+            // spellings: unmarked as the author wrote it, marker-prefixed
+            // after param substitution rewrote it. The runner binds it
+            // only once the referenced step has executed — after every
+            // validation pass — so deep validation skips the value rather
+            // than rejecting the reference text as schema-shaped data.
+            // The outer type check above still ran: substitution is
+            // textual, so the reference can only ever stand inside a
+            // string.
+            if value_has_step_node_ref(value) {
+                continue;
+            }
+            // Registered schemas carry the compiled validator in their
+            // cache (populated at insert/merge/conversion); a hand-built
+            // schema that never entered a registry compiles here instead.
+            let validator = match spec.compiled_validator() {
+                Some(cached) => std::sync::Arc::clone(cached),
+                None => {
+                    std::sync::Arc::new(compile_embedded_schema(embedded).map_err(|error| {
+                        format!(
+                            "invoke `{}` arg `{name}` has an invalid embedded JSON Schema: {error}",
+                            schema.name
+                        )
+                    })?)
+                }
+            };
             if let Err(error) = validator.validate(value) {
                 return Err(format!(
                     "invoke `{}` arg `{name}` fails its JSON Schema at `{}`: {error}",
@@ -1631,6 +1654,25 @@ fn value_has_placeholder(value: &Value) -> bool {
         Value::String(text) => string_has_placeholder(text),
         Value::Array(items) => items.iter().any(value_has_placeholder),
         Value::Object(map) => map.values().any(value_has_placeholder),
+        _ => false,
+    }
+}
+
+/// True when any string inside `value` refers to a step's result node,
+/// in either spelling: the unmarked `$step.node` an author writes, or
+/// the [`STEP_NODE_REF_MARKER`]-prefixed form param substitution rewrites
+/// it into. The marker is reserved (lint refuses it in recipes,
+/// [`apply_params`] in `--set` values), so its presence always means a
+/// reference substitution left behind, never user data. Escaped `$$`
+/// text is literal and does not count, exactly as in substitution.
+fn value_has_step_node_ref(value: &Value) -> bool {
+    match value {
+        Value::String(text) => {
+            text.contains(STEP_NODE_REF_MARKER)
+                || !step_node_refs_in_text(text, &BTreeSet::new()).is_empty()
+        }
+        Value::Array(items) => items.iter().any(value_has_step_node_ref),
+        Value::Object(map) => map.values().any(value_has_step_node_ref),
         _ => false,
     }
 }
@@ -4068,6 +4110,95 @@ assert todo-item-1 name=$title checked=false
             assert!(unknown.contains("no arg `other`"), "{unknown}");
             assert!(unknown.contains("label, target"), "{unknown}");
         }
+    }
+
+    /// A hand-built schema that never entered a registry has no compiled
+    /// cache: the check compiles the embedded schema itself, with the
+    /// same outcome as the cached path.
+    #[test]
+    fn hand_built_schemas_fall_back_to_compiling_at_check_time() {
+        let schema: OpSchema = serde_json::from_value(json!({
+            "name": "x.save",
+            "kind": "invoke",
+            "description": "save",
+            "args": {"rows": {"type": "array", "schema": {"type": "array", "items": {"type": "integer"}}}},
+        }))
+        .unwrap();
+        let spec = &schema.args.as_ref().unwrap()["rows"];
+        assert!(spec.compiled.is_none(), "no registry, no cache");
+        for bound in [false, true] {
+            check_invoke_args(&schema, &json!({"rows": [1, 2]}), bound)
+                .expect("valid rows pass the fallback compile");
+            let err = check_invoke_args(&schema, &json!({"rows": ["x"]}), bound).unwrap_err();
+            assert!(err.contains("fails its JSON Schema"), "{err}");
+        }
+        // …and a hand-built schema whose embedded schema does not compile
+        // reports the compile error at check time, exactly as before.
+        let broken: OpSchema = serde_json::from_value(json!({
+            "name": "x.save",
+            "kind": "invoke",
+            "description": "save",
+            "args": {"rows": {"type": "array", "schema": {"type": "strng"}}},
+        }))
+        .unwrap();
+        let err = check_invoke_args(&broken, &json!({"rows": [1]}), true).unwrap_err();
+        assert!(err.contains("invalid embedded JSON Schema"), "{err}");
+    }
+
+    /// `$step.node` references are runtime-dynamic in both spellings:
+    /// deep validation skips the values containing them instead of
+    /// rejecting the reference text, in the unbound and the bound check.
+    #[test]
+    fn step_node_refs_skip_deep_validation_in_both_spellings() {
+        let schema: OpSchema = serde_json::from_value(json!({
+            "name": "x.save",
+            "kind": "invoke",
+            "description": "save",
+            "args": {
+                "meta": {
+                    "type": "object",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"node": {"type": "string", "pattern": "^[a-z0-9-]+$"}},
+                        "required": ["node"],
+                        "additionalProperties": false,
+                    },
+                },
+                "tags": {
+                    "type": "array",
+                    "schema": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9-]+$"}},
+                },
+            },
+        }))
+        .unwrap();
+        // The literal reference text violates the patterns — `$` and the
+        // marker are not in `[a-z0-9-]` — so anything but a skip fails.
+        for value in [
+            json!({"meta": {"node": "$find.node"}}),
+            json!({"meta": {"node": "${find}.node"}}),
+            json!({"meta": {"node": format!("{STEP_NODE_REF_MARKER}$find.node")}}),
+            json!({"tags": ["a", "$find.node"]}),
+            json!({"tags": [format!("prefix {STEP_NODE_REF_MARKER}$find.node")]}),
+        ] {
+            for bound in [false, true] {
+                check_invoke_args(&schema, &value, bound).unwrap_or_else(|err| {
+                    panic!("{value} bound={bound} must skip deep validation: {err}")
+                });
+            }
+        }
+        // A value without a reference is still deep-validated …
+        let err =
+            check_invoke_args(&schema, &json!({"meta": {"node": "HAS CAPS"}}), true).unwrap_err();
+        assert!(err.contains("fails its JSON Schema"), "{err}");
+        // …and an escaped `$$find.node` is literal text, not a reference:
+        // it does not earn the skip and fails its pattern.
+        let err = check_invoke_args(&schema, &json!({"meta": {"node": "$$find.node"}}), true)
+            .unwrap_err();
+        assert!(err.contains("fails its JSON Schema"), "{err}");
+        // The outer type check is not skipped either: substitution is
+        // textual, so a reference can only ever stand inside a string.
+        let err = check_invoke_args(&schema, &json!({"meta": "$find.node"}), true).unwrap_err();
+        assert!(err.contains("must be object"), "{err}");
     }
 
     /// One bad `needs` entry does not hide a cycle elsewhere, and is not

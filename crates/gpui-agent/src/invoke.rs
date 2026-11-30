@@ -142,9 +142,28 @@ pub struct InvokeArg {
     /// this crate deliberately checks names and top-level types only,
     /// and never compiles or applies it. Boolean schemas are valid JSON
     /// Schemas; external references are the consumer validator's
-    /// business, not part of this wire type.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// business, not part of this wire type. An explicit `null` is not a
+    /// schema — it is rejected on parse; leave the key out instead.
+    #[serde(
+        default,
+        deserialize_with = "embedded_schema",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub schema: Option<serde_json::Value>,
+}
+
+/// `schema` when the wire writes it: a JSON Schema, never `null`. Left
+/// out, the field's default (`None`) applies and this is not called.
+fn embedded_schema<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if value.is_null() {
+        return Err(serde::de::Error::custom(
+            "schema must be a JSON Schema (object or boolean), not null — leave the key out instead",
+        ));
+    }
+    Ok(Some(value))
 }
 
 impl InvokeArg {
@@ -505,6 +524,56 @@ mod tests {
         assert_eq!(err, "invoke `todo.add` arg `title` must be string, got 5");
         let err = check_invoke_args(&table(), "todo.add", &serde_json::json!([1])).unwrap_err();
         assert_eq!(err, "invoke `todo.add` args must be an object");
+    }
+
+    #[test]
+    fn explicit_null_schema_is_rejected_while_absent_stays_none() {
+        // Absent: `schema` is `None` and no key materializes on the wire.
+        let json = serde_json::json!({"name": "title", "type": "string", "required": true});
+        let arg: InvokeArg = serde_json::from_value(json).expect("absent schema parses");
+        assert_eq!(arg.schema, None);
+        assert!(
+            !serde_json::to_value(&arg)
+                .expect("serializes")
+                .as_object()
+                .expect("object")
+                .contains_key("schema"),
+            "an absent schema must not materialize on the wire"
+        );
+
+        // Explicit null is not a schema and not the absent spelling:
+        // refuse it on the wire rather than reading it as `None`.
+        let err = serde_json::from_value::<InvokeArg>(serde_json::json!({
+            "name": "title",
+            "type": "string",
+            "required": true,
+            "schema": null,
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("not null"), "{err}");
+
+        // …inside a full table row too, where `table_from` surfaces it.
+        let err = InvokeSpec::table_from(Some(&serde_json::json!({
+            "invokes": [{
+                "name": "x.save",
+                "description": "Save.",
+                "effects": [],
+                "idempotent": false,
+                "args": [{"name": "rows", "type": "array", "required": true, "schema": null}],
+            }],
+        })))
+        .unwrap_err();
+        assert!(err.contains("bad invokes response"), "{err}");
+
+        // Boolean schemas remain valid JSON Schemas on the wire.
+        let arg: InvokeArg = serde_json::from_value(serde_json::json!({
+            "name": "payload",
+            "type": "any",
+            "required": false,
+            "schema": false,
+        }))
+        .expect("boolean schemas parse");
+        assert_eq!(arg.schema, Some(serde_json::json!(false)));
     }
 
     #[test]

@@ -5,9 +5,7 @@ use gpui_agent::invoke::{InvokeEffect, InvokeSpec};
 use serde_json::json;
 
 use crate::error::{RecipeError, RecipeErrorCode, err};
-use crate::schema::{
-    ArgSchema, Effect, OpSchema, SchemaKind, compile_embedded_schema, invalid_embedded_schema,
-};
+use crate::schema::{ArgSchema, Effect, OpSchema, SchemaKind, invalid_embedded_schema};
 
 /// In-process schema registry. No network, no shell data sources.
 #[derive(Debug, Clone, Default)]
@@ -23,10 +21,26 @@ impl Registry {
 
     /// Add a schema after validating it.
     ///
+    /// Embedded argument schemas are compiled into their caches here, so
+    /// recipe validation against a registered schema never recompiles
+    /// per step. The compile is unconditional — a cache re-entering with
+    /// a cloned schema cannot outlive the `schema` value it derives from.
+    ///
     /// # Errors
     /// [`OpSchema::validate`] violations.
-    pub fn insert(&mut self, schema: OpSchema) -> Result<(), RecipeError> {
+    pub fn insert(&mut self, mut schema: OpSchema) -> Result<(), RecipeError> {
         schema.validate()?;
+        // `validate` already compiled every embedded schema once to prove
+        // compilability; this second compile is the cached copy validation
+        // reuses. It cannot fail after validation passed, but an error is
+        // an error — never a silently skipped cache.
+        for (arg_name, spec) in schema.args.iter_mut().flatten() {
+            if spec.schema.is_some()
+                && let Err(error) = spec.compile_cache()
+            {
+                return Err(invalid_embedded_schema(&schema.name, arg_name, &error));
+            }
+        }
         self.schemas.insert(schema.name.clone(), schema);
         Ok(())
     }
@@ -181,6 +195,7 @@ fn arg(ty: &str, required: bool) -> ArgSchema {
         ty: ty.into(),
         required,
         schema: None,
+        compiled: None,
     }
 }
 
@@ -619,30 +634,26 @@ pub fn op_schema_from_invoke(spec: &InvokeSpec) -> Result<OpSchema, RecipeError>
             _ => Effect::Write,
         })
         .collect();
-    let args: BTreeMap<String, ArgSchema> = spec
-        .args
-        .iter()
-        .map(|arg| {
-            (
-                arg.name.clone(),
-                ArgSchema {
-                    ty: arg.ty.as_str().to_string(),
-                    required: arg.required,
-                    schema: arg.schema.clone(),
-                },
-            )
-        })
-        .collect();
     // A host table is metadata, not proof that its embedded schemas
     // compile: conversion/export must not write a file that fails only
-    // when someone later validates it.
-    for (arg_name, arg) in &args {
-        if let Some(schema) = &arg.schema
-            && let Err(error) = compile_embedded_schema(schema)
+    // when someone later validates it. The compile doubles as the cache
+    // population, so a converted schema never recompiles per step either.
+    let mut args = BTreeMap::new();
+    for arg in &spec.args {
+        let mut converted = ArgSchema {
+            ty: arg.ty.as_str().to_string(),
+            required: arg.required,
+            schema: arg.schema.clone(),
+            compiled: None,
+        };
+        if converted.schema.is_some()
+            && let Err(error) = converted.compile_cache()
         {
-            return Err(invalid_embedded_schema(&spec.name, arg_name, &error));
+            return Err(invalid_embedded_schema(&spec.name, &arg.name, &error));
         }
+        args.insert(arg.name.clone(), converted);
     }
+    let args: BTreeMap<String, ArgSchema> = args;
     Ok(OpSchema {
         name: spec.name.clone(),
         kind: SchemaKind::Invoke,
@@ -791,6 +802,69 @@ mod tests {
         // `Some({})`, not `None`: the table knows the invoke takes no
         // arguments, so an arg passed anyway is refused downstream.
         assert_eq!(schema.args, Some(BTreeMap::new()));
+    }
+
+    #[test]
+    fn insert_and_conversion_populate_the_compiled_validator_cache() {
+        use gpui_agent::invoke::{InvokeArg, InvokeArgType};
+
+        // Conversion compiles once, into the cache: the converted schema
+        // never needs the check-time fallback.
+        let spec = InvokeSpec::new("x.save", "Save rows.").with_arg(
+            InvokeArg::required("rows", InvokeArgType::Array).with_schema(json!({
+                "type": "array",
+                "items": {"type": "integer"},
+            })),
+        );
+        let converted = op_schema_from_invoke(&spec).expect("converts");
+        let spec = &converted.args.as_ref().expect("args")["rows"];
+        assert!(
+            spec.compiled.is_some(),
+            "conversion must populate the compiled cache"
+        );
+
+        // Insertion compiles freshly, so even a cache that somehow lagged
+        // its `schema` cannot survive into the registry.
+        let mut reg = Registry::new();
+        reg.insert(converted).expect("inserts");
+        let cached = &reg
+            .get("x.save")
+            .expect("x.save")
+            .args
+            .as_ref()
+            .expect("args")["rows"];
+        let validator = cached.compiled_validator().expect("insert populates");
+        assert!(validator.is_valid(&json!([1, 2])));
+        assert!(!validator.is_valid(&json!(["x"])));
+
+        // The cached compile is the bounded offline one: the same
+        // backtracking budget as a fresh compile, not the engine default.
+        let hostile = json!(format!("{}b", "a".repeat(35)));
+        let mut schema = OpSchema::new("x.pat", SchemaKind::Invoke, "pattern fixture");
+        schema.args = Some(BTreeMap::from([(
+            "text".to_string(),
+            ArgSchema::new("string").with_schema(json!({
+                "type": "string",
+                "pattern": r"^(a|aa)+\1$",
+            })),
+        )]));
+        let mut reg = Registry::new();
+        reg.insert(schema).expect("hostile pattern compiles");
+        let cached = &reg
+            .get("x.pat")
+            .expect("x.pat")
+            .args
+            .as_ref()
+            .expect("args")["text"];
+        let err = cached
+            .compiled_validator()
+            .expect("cache")
+            .validate(&hostile)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("backtrack"),
+            "the cached validator must be the bounded one: {err}"
+        );
     }
 
     #[test]

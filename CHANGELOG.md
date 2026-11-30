@@ -35,10 +35,16 @@ The release also adds public invoke types rather than changing existing ones: `g
   inside an object/array/other argument. It round-trips through `Op::Invokes`,
   `op_schema_from_invoke`, and `schema_file_json_from_invoke_table`. `gpui-agent-recipe` compiles it
   when schema rows validate/load and checks values in `check_invoke_args`; malformed embedded schemas
-  are `recipe_invalid_schema`, and value violations are `recipe_invalid_args`. Values containing
-  nested `$param`s skip deep validation until binding, then validate as substituted — nested
-  placeholders remain strings because no speculative deep coercion was added. The live host
-  pre-dispatch gate intentionally remains names/top-level types only.
+  are `recipe_invalid_schema`, and value violations are `recipe_invalid_args`. Compilation is
+  explicitly offline — external `http`/`file` `$ref`s fail rather than reading the network or
+  filesystem, however cargo feature unification resolves jsonschema's retrieval features — and bounds
+  fancy-regex backtracking, so hostile `pattern`s error instead of stalling validation. Registered
+  schemas cache the compiled validator instead of recompiling per step. Values containing nested
+  `$param`s skip deep validation until binding, then validate as substituted — nested placeholders
+  remain strings because no speculative deep coercion was added; values containing a `$<step>.node`
+  reference skip deep validation entirely, since the reference binds only at runtime. `"schema":
+  null` is rejected on the wire and in schema files — the key is either a JSON Schema or absent. The
+  live host pre-dispatch gate intentionally remains names/top-level types only.
 - **Schema validation now fails closed (compatibility tightening).** Unknown keys in an argument
   spec and unknown top-level type spellings are `recipe_invalid_schema` at load/validation rather
   than silent pass-throughs. The accepted spellings are `string`, `number`, `integer`, `bool`,

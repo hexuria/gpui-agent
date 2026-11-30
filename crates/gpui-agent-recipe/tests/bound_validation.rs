@@ -448,6 +448,169 @@ fn optional_absent_nested_placeholders_are_still_omitted_at_depth() {
 }
 
 #[test]
+fn external_refs_are_schema_load_errors_http_and_file() {
+    // The build is explicitly offline: no `$ref` becomes a network or
+    // file read at compile time, however feature unification resolves
+    // jsonschema's resolve-http/resolve-file features.
+    for reference in [
+        "https://example.com/schema.json",
+        "http://example.com/schema.json",
+        "file:///etc/passwd",
+    ] {
+        let mut schema = x_save_schema("any");
+        *schema
+            .pointer_mut("/schemas/0/args/rows/schema")
+            .expect("rows schema fixture") = json!({"$ref": reference});
+        let err = load_schema_text(&schema.to_string()).unwrap_err();
+        assert_eq!(err.code, RecipeErrorCode::InvalidSchema, "{reference}");
+        assert!(
+            err.to_string().contains("invalid embedded JSON Schema"),
+            "{reference}: {err}"
+        );
+    }
+    // Internal references still compile and validate.
+    let mut schema = x_save_schema("any");
+    *schema
+        .pointer_mut("/schemas/0/args/rows/schema")
+        .expect("rows schema fixture") = json!({
+        "$defs": {"row": {"type": "object", "required": ["id"]}},
+        "type": "array",
+        "items": {"$ref": "#/$defs/row"},
+    });
+    let registry = registry_with_schema(&schema);
+    validate_recipe(&recipe_to_x_save(&json!({"rows": [{"id": 1}]})), &registry)
+        .expect("internal refs validate");
+    let err = validate_recipe(&recipe_to_x_save(&json!({"rows": [{}]})), &registry).unwrap_err();
+    assert!(err.to_string().contains("fails its JSON Schema"), "{err}");
+}
+
+#[test]
+fn hostile_patterns_are_backtrack_bounded_end_to_end() {
+    // `(a|aa)+\1` cannot delegate its backreference to the linear-time
+    // engine: on a non-matching tail the match explores every a/aa
+    // partition — exponential in the input length. The bounded compile
+    // turns that into a fast validation error; unbounded, this input is
+    // minutes of backtracking. The test completing at all is the
+    // boundedness proof.
+    let mut schema = x_save_schema("any");
+    *schema
+        .pointer_mut("/schemas/0/args/tags/schema")
+        .expect("tags schema fixture") = json!({
+        "type": "array",
+        "items": {"type": "string", "pattern": r"^(a|aa)+\1$"},
+    });
+    let registry = registry_with_schema(&schema);
+    let hostile = recipe_to_x_save(&json!({
+        "tags": [format!("{}b", "a".repeat(35))],
+    }));
+    let err = validate_recipe(&hostile, &registry).unwrap_err();
+    assert_eq!(err.code, RecipeErrorCode::InvalidArgs, "{err}");
+    let text = err.to_string();
+    assert!(text.contains("fails its JSON Schema"), "{text}");
+    assert!(text.contains("backtrack"), "{text}");
+
+    // A matching input still passes: the bound cuts off pathological
+    // exploration, not ordinary matches.
+    validate_recipe(&recipe_to_x_save(&json!({"tags": ["aa"]})), &registry)
+        .expect("a matching input validates");
+}
+
+#[test]
+fn explicit_null_embedded_schema_is_a_file_load_error() {
+    let mut schema = x_save_schema("any");
+    *schema
+        .pointer_mut("/schemas/0/args/rows/schema")
+        .expect("rows schema fixture") = Value::Null;
+    let err = load_schema_text(&schema.to_string()).unwrap_err();
+    assert_eq!(err.code, RecipeErrorCode::InvalidSchema, "{err}");
+    assert!(err.to_string().contains("not null"), "{err}");
+
+    // Absent stays absent: the same file without the key loads and the
+    // arg carries no schema.
+    let mut schema = x_save_schema("any");
+    schema
+        .pointer_mut("/schemas/0/args/rows")
+        .and_then(Value::as_object_mut)
+        .expect("rows arg fixture")
+        .remove("schema");
+    let registry = registry_with_schema(&schema);
+    let row = registry.get("x.save").expect("x.save");
+    assert_eq!(
+        row.args.as_ref().expect("args")["rows"].schema,
+        None,
+        "absent schema remains None"
+    );
+}
+
+/// The node-reference fixture: `find` is a `scroll_until` step, `save`
+/// consumes its result node inside invoke args. The embedded patterns
+/// reject both the unmarked `$find.node` text and the marked form, so
+/// anything but a deep-validation skip fails.
+fn node_ref_schema() -> Value {
+    json!({
+        "schemas": [{
+            "name": "x.save",
+            "kind": "invoke",
+            "description": "Node ref fixture.",
+            "args": {
+                "meta": {
+                    "type": "object",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"node": {"type": "string", "pattern": "^[a-z0-9-]+$"}},
+                        "required": ["node"],
+                        "additionalProperties": false,
+                    },
+                },
+                "tags": {
+                    "type": "array",
+                    "schema": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9-]+$"}},
+                },
+            },
+        }],
+    })
+}
+
+fn node_ref_recipe(args: &Value) -> Recipe {
+    Recipe::from_json(
+        &json!({
+            "name": "save",
+            "steps": [
+                {"id": "find", "op": "scroll_until", "target": "list", "until": "row", "dy": 100},
+                {"id": "save", "op": "invoke", "name": "x.save", "args": args},
+            ],
+        })
+        .to_string(),
+    )
+    .expect("recipe fixture parses")
+}
+
+#[test]
+fn step_node_refs_skip_deep_validation_before_and_after_binding() {
+    let registry = registry_with_schema(&node_ref_schema());
+
+    for args in [
+        json!({"meta": {"node": "$find.node"}}),
+        json!({"meta": {"node": "${find}.node"}}),
+        json!({"meta": {"node": "prefix $find.node suffix"}}),
+        json!({"tags": ["a", "$find.node"]}),
+    ] {
+        let recipe = node_ref_recipe(&args);
+        validate_recipe(&recipe, &registry)
+            .unwrap_or_else(|err| panic!("{args} must skip deep validation before binding: {err}"));
+        compile_plan(&recipe, &BTreeMap::new(), &registry).unwrap_or_else(|err| {
+            panic!("{args} must skip deep validation of the marked form after binding: {err}")
+        });
+    }
+
+    // Without a reference the same shapes are still deep-validated.
+    let bad = node_ref_recipe(&json!({"meta": {"node": "HAS CAPS"}}));
+    let err = validate_recipe(&bad, &registry).unwrap_err();
+    assert_eq!(err.code, RecipeErrorCode::InvalidArgs, "{err}");
+    assert!(err.to_string().contains("fails its JSON Schema"), "{err}");
+}
+
+#[test]
 fn schema_files_without_embedded_schemas_keep_the_old_shallow_behavior() {
     let schema = json!({
         "schemas": [{
