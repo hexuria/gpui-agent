@@ -645,18 +645,14 @@ impl TodoStore {
         modifiers: &[KeyModifier],
     ) -> Result<DispatchResult, String> {
         let ctrl_only = modifiers.len() == 1 && modifiers[0] == KeyModifier::Ctrl;
+        if !modifiers.is_empty() && !ctrl_only {
+            let chord = gpui_agent::modifier_chord(modifiers);
+            return Err(format!(
+                "unhandled modifiers `{chord}` on `{target}`: this store maps Control-click to the secondary press and implements no other click chord — nothing was clicked"
+            ));
+        }
         if button.is_secondary() || ctrl_only {
             return self.secondary_press(target);
-        }
-        if !modifiers.is_empty() {
-            let chord = modifiers
-                .iter()
-                .map(|m| m.as_str())
-                .collect::<Vec<_>>()
-                .join("+");
-            return Err(format!(
-                "unhandled modifiers `{chord}` on `{target}`: this store maps Control-click to                  the secondary press and implements no other click chord — nothing was clicked"
-            ));
         }
         self.click(target)
     }
@@ -819,15 +815,11 @@ impl TodoStore {
                 "view": text_editing::marker_view(&self.draft, self.draft_caret, self.draft_selection),
             })));
         }
-        let mut chord = modifiers
-            .iter()
-            .map(|m| m.as_str())
-            .collect::<Vec<_>>()
-            .join("+");
+        let mut chord = gpui_agent::modifier_chord(modifiers);
         chord.push('+');
         chord.push_str(key);
         Err(format!(
-            "unhandled key chord `{chord}` on `{target}`: this store implements select-all              (ctrl+a / cmd+a) on `{input}` only — nothing was typed",
+            "unhandled key chord `{chord}` on `{target}`: this store implements select-all (ctrl+a / cmd+a) on `{input}` only — nothing was typed",
             input = ids::INPUT,
         ))
     }

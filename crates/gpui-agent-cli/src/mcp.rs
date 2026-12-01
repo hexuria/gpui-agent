@@ -254,8 +254,10 @@ pub(crate) fn tools() -> Vec<Value> {
         ),
         tool(
             "key",
-            "Send a key (Enter, Backspace, …) to a widget. No modifiers. Optional delivery=virtual uses GPUI dispatch_keystroke. Modifier chords use the keybinding tool.",
-            with_no_read_back(input_schema_with_delivery(&["target", "key"])),
+            "Send a key (Enter, Backspace, …) to a widget, with `modifiers` ([ctrl,shift,alt,cmd] entries) for a chord; needs the host feature `modifiers`. Optional delivery=virtual uses GPUI dispatch_keystroke.",
+            with_no_read_back(with_modifiers(input_schema_with_delivery(&[
+                "target", "key",
+            ]))),
         ),
         tool(
             "keybinding",

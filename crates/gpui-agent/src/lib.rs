@@ -96,7 +96,7 @@ pub use protocol::{
     PRESS_WITHIN_FEATURE, PROTOCOL_OP_NAMES, PROTOCOL_VERSION, PlatformKind, PressButton, ReadBack,
     Request, Response, SECONDARY_PRESS_FEATURE, ScreenshotMode, SnapshotFormat, SwipeDirection,
     SystemAction, TEXT_PLACEMENT_FEATURE, UNSUPPORTED_OP, is_protocol_op_name, is_unsupported_op,
-    unsupported_op,
+    modifier_chord, unsupported_op,
 };
 pub use screenshot::{
     SCREENSHOT_BACKEND_SCREENCAPTURE, SCREENSHOT_UNAVAILABLE, TEST_PNG, accept_written_png,

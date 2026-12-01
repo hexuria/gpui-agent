@@ -349,6 +349,15 @@ impl KeyModifier {
     }
 }
 
+/// Format a modifier list as `ctrl+shift+…` for user-facing errors.
+pub fn modifier_chord(modifiers: &[KeyModifier]) -> String {
+    modifiers
+        .iter()
+        .map(|modifier| modifier.as_str())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 impl std::fmt::Display for KeyModifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())

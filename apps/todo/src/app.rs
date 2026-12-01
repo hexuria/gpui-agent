@@ -919,13 +919,9 @@ impl TodoApp {
         if modifiers.is_empty() {
             return Ok(());
         }
-        let chord = modifiers
-            .iter()
-            .map(|m| m.as_str())
-            .collect::<Vec<_>>()
-            .join("+");
+        let chord = gpui_agent::modifier_chord(modifiers);
         Err(format!(
-            "virtual delivery of a modified {op} (`{chord}`) is not implemented: the GPUI input              path in this slice delivers bare keystrokes and primary clicks only, and a modifier              that cannot be delivered must not be dropped — use delivery=semantic"
+            "virtual delivery of a modified {op} (`{chord}`) is not implemented: the GPUI input path in this slice delivers bare keystrokes and primary clicks only, and a modifier that cannot be delivered must not be dropped — use delivery=semantic"
         ))
     }
 
