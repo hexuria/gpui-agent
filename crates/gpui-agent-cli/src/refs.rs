@@ -307,6 +307,11 @@ mod tests {
             child.bounds.h = 0.0;
             child.states.push("system".into());
         }
+        // The system exemption does not make meaningless containers visible.
+        let mut bare = node("bare-system", "generic", "", vec![]);
+        bare.bounds.w = 0.0;
+        bare.bounds.h = 0.0;
+        bare.states.push("system".into());
         let tree = UiTree {
             app: "t".into(),
             platform: gpui_agent::protocol::PlatformKind::Headless,
@@ -315,7 +320,7 @@ mod tests {
                 "root",
                 "generic",
                 "",
-                vec![node("sized", "button", "App", vec![]), menu],
+                vec![node("sized", "button", "App", vec![]), menu, bare],
             )],
             rev: None,
         };

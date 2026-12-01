@@ -283,7 +283,8 @@ gpui-agent assert --id todo-add --in-viewport   # desktop with real bounds
 A host marks platform-owned UI that is not part of the app's view tree with
 the `system` state. Native text menus use this marker. Such a node can be
 listed in `snapshot --refs` even when the platform cannot expose the bounds
-of its floating surface; zero bounds still mean off-screen for ordinary app
+of its floating surface. On a host that otherwise reports geometry,
+`snapshot --refs` still treats zero bounds as off-screen for ordinary app
 nodes.
 
 ### Secret values
