@@ -278,6 +278,15 @@ gpui-agent assert --id todo-add --in-viewport   # desktop with real bounds
 {"v":2,"id":"1","op":"wait_until","timeout_ms":1000,"target":"todo-nav","visible":false}
 ```
 
+### System UI nodes
+
+A host marks platform-owned UI that is not part of the app's view tree with
+the `system` state. Native text menus use this marker. Such a node can be
+listed in `snapshot --refs` even when the platform cannot expose the bounds
+of its floating surface. On a host that otherwise reports geometry,
+`snapshot --refs` still treats zero bounds as off-screen for ordinary app
+nodes.
+
 ### Secret values
 
 A node whose `role` or one of whose `states` is `password` or `secret`

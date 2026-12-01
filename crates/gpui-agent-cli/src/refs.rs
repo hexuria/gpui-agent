@@ -74,7 +74,8 @@ pub(crate) fn has_ref(arg: &str) -> bool {
 
 /// A node earns a line when it says something or can be acted on; bare
 /// layout containers only pass their children up. Where the host gives
-/// geometry (`sized`), a node without any is not on screen. A node whose
+/// geometry (`sized`), a node without any is not on screen, except system
+/// UI whose floating bounds the platform cannot expose. A node whose
 /// children an outline cut is always listed, so its ref can be the next
 /// `--root`.
 #[expect(
@@ -83,10 +84,10 @@ pub(crate) fn has_ref(arg: &str) -> bool {
 )]
 fn listed(node: &OutlineNode, sized: bool) -> bool {
     let shown = &node.node;
+    let meaningful = shown.role != "generic" || !shown.name.is_empty() || shown.value.is_some();
+    let system = shown.states.iter().any(|state| state == "system");
     shown.visible
-        && (node.children_count.is_some()
-            || ((!sized || has_size(shown))
-                && (shown.role != "generic" || !shown.name.is_empty() || shown.value.is_some())))
+        && (node.children_count.is_some() || (meaningful && (system || !sized || has_size(shown))))
 }
 
 fn has_size(node: &UiNode) -> bool {
@@ -286,6 +287,47 @@ mod tests {
         node.bounds.h = 10.0;
         node.children = children;
         node
+    }
+
+    #[test]
+    fn system_ui_without_bounds_still_earns_refs() {
+        // A native menu exists because the platform shows it, even where the
+        // platform does not expose its floating bounds.
+        let mut menu = node(
+            "system-text-menu",
+            "menu",
+            "Text menu",
+            vec![node("system-text-menu-copy", "menuitem", "copy", vec![])],
+        );
+        menu.bounds.w = 0.0;
+        menu.bounds.h = 0.0;
+        menu.states.push("system".into());
+        for child in &mut menu.children {
+            child.bounds.w = 0.0;
+            child.bounds.h = 0.0;
+            child.states.push("system".into());
+        }
+        // The system exemption does not make meaningless containers visible.
+        let mut bare = node("bare-system", "generic", "", vec![]);
+        bare.bounds.w = 0.0;
+        bare.bounds.h = 0.0;
+        bare.states.push("system".into());
+        let tree = UiTree {
+            app: "t".into(),
+            platform: gpui_agent::protocol::PlatformKind::Headless,
+            ready: true,
+            nodes: vec![node(
+                "root",
+                "generic",
+                "",
+                vec![node("sized", "button", "App", vec![]), menu, bare],
+            )],
+            rev: None,
+        };
+        assert_eq!(
+            render_tree(&tree).0,
+            "@e1 button \"App\"\n@e2 menu \"Text menu\"\n  @e3 menuitem \"copy\"\n"
+        );
     }
 
     #[test]
