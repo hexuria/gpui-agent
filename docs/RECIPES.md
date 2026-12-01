@@ -565,6 +565,17 @@ assert todo-item-1 checked=true
   intended. The target-independent `x` / `y` point fields remain ignored
   when `target` is set and are not reused
   for this aim.
+- `press` accepts `--button primary|secondary` (JSON: `button`) and
+  `press` / `click` / `key` accept `--mod <ctrl|shift|alt|cmd>`
+  (JSON: `modifiers`), repeatable for a chord. Both are the additive
+  field capabilities of [PROTOCOL.md](PROTOCOL.md): absent/primary/empty
+  is exactly the pre-feature input and gates nothing; a secondary button
+  or a non-empty chord is sent only to a host listing `secondary_press`
+  or `modifiers`, and the preflight refuses the run before the first
+  wave otherwise. A repeated `--mod` and a repeated `--button` are
+  refused, as on the wire. `long_press` takes neither — a held secondary
+  press has no portable meaning — and `click` takes no `--button`: the
+  secondary-press intent on a semantic host is `press --button secondary`.
 - `type` accepts `--key-delay-ms <n>` (JSON: `key_delay_ms`): the text
   is [paced](#paced-typing), `n` milliseconds between two keys.
 - `scroll <target> --dy <n> [--dx <n>]` is the JSON `scroll` op;

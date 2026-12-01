@@ -1384,9 +1384,10 @@ impl AgentClient {
     /// `Some(invoke)` when the host needs the 0.1 spelling, `None` when
     /// `op` goes as written, `Err(unsupported_op)` when it cannot be sent.
     fn negotiated(&mut self, op: &Op, deadline: std::time::Instant) -> Result<Option<Op>, String> {
-        let Some(feature) = op.feature() else {
+        let needed = op.features();
+        if needed.is_empty() {
             return Ok(None);
-        };
+        }
         if self.as_written {
             return Ok(None);
         }
@@ -1415,20 +1416,51 @@ impl AgentClient {
         }
         let host_protocol = self.hello_protocol;
         let features = self.features.as_deref().unwrap_or_default();
-        if features.iter().any(|f| f == feature) {
+        let missing: Vec<&str> = needed
+            .iter()
+            .copied()
+            .filter(|need| !features.iter().any(|f| f == need))
+            .collect();
+        if missing.is_empty() {
             return Ok(None);
         }
-        // `within` is a field capability, not an op: a 0.4.1 host would
-        // ignore it and press the centre, so name the boundary explicitly.
-        if feature == "press_within" {
+        // Field capabilities are not ops: a pre-feature host would ignore
+        // the field and deliver the wrong input, so name the boundary
+        // explicitly. The first missing one in the op's deterministic
+        // `features()` order is the one the error describes.
+        let field_capability = |feature: &str, field: &str, consequence: &str| {
             let protocol = host_protocol.map_or_else(
                 || "an unreported wire protocol".to_string(),
                 |version| format!("wire protocol {version}"),
             );
-            return Err(format!(
-                "unsupported_op: this host speaks {protocol} and does not list `press_within` in hello.features; `within` requires gpui-agent 0.5.0 or another host advertising it (a 0.4.1 host would ignore `within` and press the centre)"
-            ));
+            format!(
+                "unsupported_op: this host speaks {protocol} and does not list `{feature}` in hello.features; `{field}` requires gpui-agent 0.5.0 or another host advertising it ({consequence})"
+            )
+        };
+        for &feature in &missing {
+            let bespoke = match feature {
+                "press_within" => Some(field_capability(
+                    "press_within",
+                    "within",
+                    "a 0.4.1 host would ignore `within` and press the centre",
+                )),
+                crate::protocol::SECONDARY_PRESS_FEATURE => Some(field_capability(
+                    "secondary_press",
+                    "button",
+                    "a pre-feature host would ignore `button` and primary-press",
+                )),
+                crate::protocol::MODIFIERS_FEATURE => Some(field_capability(
+                    "modifiers",
+                    "modifiers",
+                    "a pre-feature host would ignore `modifiers` and deliver the bare input",
+                )),
+                _ => None,
+            };
+            if let Some(err) = bespoke {
+                return Err(err);
+            }
         }
+        let feature = missing[0];
         // A host on this dispatcher (it lists `screenshot_inline`) that
         // omits a feature means it: only a 0.1 host gets the old spelling.
         if features.iter().any(|f| f == "screenshot_inline") {
@@ -1461,6 +1493,7 @@ impl AgentClient {
         self.expect_ok(Op::Click {
             target: target.into(),
             delivery,
+            modifiers: Vec::new(),
             expect_fingerprint: None,
         })
     }
@@ -1526,6 +1559,7 @@ impl AgentClient {
             target: target.into(),
             key: key.into(),
             delivery,
+            modifiers: Vec::new(),
             expect_fingerprint: None,
         })
     }

@@ -341,6 +341,19 @@
               ],
               "minimum": 0,
               "description": "Node fingerprint from a snapshot; the step fails if the node changed."
+            },
+            "modifiers": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "ctrl",
+                  "shift",
+                  "alt",
+                  "cmd"
+                ]
+              },
+              "uniqueItems": true,
+              "description": "Modifier keys held for the input. Requires host feature modifiers."
             }
           },
           "required": [
@@ -616,6 +629,19 @@
               ],
               "minimum": 0,
               "description": "Node fingerprint from a snapshot; the step fails if the node changed."
+            },
+            "modifiers": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "ctrl",
+                  "shift",
+                  "alt",
+                  "cmd"
+                ]
+              },
+              "uniqueItems": true,
+              "description": "Modifier keys held for the input. Requires host feature modifiers."
             }
           },
           "required": [
@@ -1219,6 +1245,26 @@
               ],
               "minimum": 0,
               "description": "Node fingerprint from a snapshot; the step fails if the node changed."
+            },
+            "button": {
+              "enum": [
+                "primary",
+                "secondary"
+              ],
+              "description": "Which button presses; secondary requires host feature secondary_press."
+            },
+            "modifiers": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "ctrl",
+                  "shift",
+                  "alt",
+                  "cmd"
+                ]
+              },
+              "uniqueItems": true,
+              "description": "Modifier keys held for the input. Requires host feature modifiers."
             },
             "within": {
               "type": [

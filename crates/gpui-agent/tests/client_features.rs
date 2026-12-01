@@ -13,8 +13,8 @@ use std::{
 };
 
 use gpui_agent::{
-    AgentClient, HelloAuth, HelloInfo, PROTOCOL_VERSION, PlatformKind, Response, ScreenshotMode,
-    challenge_for_nonce, hmac_hex, is_unsupported_op,
+    AgentClient, HelloAuth, HelloInfo, PROTOCOL_VERSION, PlatformKind, PressButton, Response,
+    ScreenshotMode, challenge_for_nonce, hmac_hex, is_unsupported_op,
     protocol::{AssertSpec, Op},
 };
 
@@ -83,6 +83,8 @@ fn press() -> Op {
         y: None,
         within: None,
         expect_fingerprint: None,
+        button: PressButton::Primary,
+        modifiers: Vec::new(),
     }
 }
 
@@ -232,6 +234,8 @@ fn press_within_is_refused_without_the_capability_and_sent_with_it() {
         y: None,
         within: Some(PointOffset { x: 12.0, y: 8.0 }),
         expect_fingerprint: None,
+        button: PressButton::Primary,
+        modifiers: Vec::new(),
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -672,4 +676,211 @@ fn invoke_table_reads_a_present_empty_array_as_empty() {
     let addr = serve_one_invokes_reply(serde_json::json!({"invokes": []}));
     let mut client = AgentClient::connect(addr).with_timeout(Duration::from_secs(2));
     assert_eq!(client.invoke_table().unwrap(), vec![]);
+}
+
+#[test]
+fn secondary_press_and_modifiers_are_refused_without_their_capabilities() {
+    use gpui_agent::protocol::KeyModifier;
+
+    let secondary_press = || Op::Press {
+        target: Some("button".into()),
+        x: None,
+        y: None,
+        within: None,
+        button: PressButton::Secondary,
+        modifiers: Vec::new(),
+        expect_fingerprint: None,
+    };
+    let modified_key = || Op::Key {
+        target: "input".into(),
+        key: "a".into(),
+        delivery: gpui_agent::DeliveryMode::Semantic,
+        modifiers: vec![KeyModifier::Ctrl],
+        expect_fingerprint: None,
+    };
+
+    // A host listing `press` but neither field capability is never sent
+    // either op, and the refusal names the missing capability.
+    for (op, capability) in [
+        (secondary_press(), "secondary_press"),
+        (modified_key(), "modifiers"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut writer = accept_with_timeout(&listener);
+            writer
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut reader = BufReader::new(writer.try_clone().unwrap());
+            let request = read_request(&mut reader);
+            assert_eq!(request["op"], "hello");
+            respond(&mut writer, &request, Some(hello(&["press"])));
+            let mut line = String::new();
+            let error = reader.read_line(&mut line).unwrap_err();
+            assert!(matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ));
+        });
+        let mut client = AgentClient::connect(addr).with_timeout(Duration::from_secs(2));
+        let error = client.gated(op).unwrap_err();
+        assert!(is_unsupported_op(&error), "{error}");
+        assert!(error.contains(capability), "{error}");
+        assert!(
+            error.contains(&format!("wire protocol {PROTOCOL_VERSION}")),
+            "{error}"
+        );
+        server.join().unwrap();
+    }
+
+    // The host listing both capabilities is sent the op as written.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut writer = accept_with_timeout(&listener);
+        let mut reader = BufReader::new(writer.try_clone().unwrap());
+        let request = read_request(&mut reader);
+        assert_eq!(request["op"], "hello");
+        respond(
+            &mut writer,
+            &request,
+            Some(hello(&["press", "secondary_press", "modifiers"])),
+        );
+        let request = read_request(&mut reader);
+        assert_eq!(request["op"], "press");
+        assert_eq!(request["button"], "secondary");
+        respond(&mut writer, &request, None);
+        let request = read_request(&mut reader);
+        assert_eq!(request["op"], "key");
+        assert_eq!(request["modifiers"][0], "ctrl");
+        respond(&mut writer, &request, None);
+    });
+    let mut client = AgentClient::connect(addr).with_timeout(Duration::from_secs(2));
+    assert!(client.gated(secondary_press()).unwrap().ok);
+    assert!(client.gated(modified_key()).unwrap().ok);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_press_needing_two_capabilities_requires_both() {
+    use gpui_agent::protocol::KeyModifier;
+
+    // A secondary press with modifiers needs `secondary_press` *and*
+    // `modifiers` (each implies nothing about the other). A host listing
+    // only one is never sent the op.
+    let chord_press = || Op::Press {
+        target: Some("button".into()),
+        x: None,
+        y: None,
+        within: None,
+        button: PressButton::Secondary,
+        modifiers: vec![KeyModifier::Shift],
+        expect_fingerprint: None,
+    };
+    for features in [vec!["press", "secondary_press"], vec!["press", "modifiers"]] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut writer = accept_with_timeout(&listener);
+            writer
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut reader = BufReader::new(writer.try_clone().unwrap());
+            let request = read_request(&mut reader);
+            assert_eq!(request["op"], "hello");
+            respond(&mut writer, &request, Some(hello(&features)));
+            let mut line = String::new();
+            let error = reader.read_line(&mut line).unwrap_err();
+            assert!(matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ));
+        });
+        let mut client = AgentClient::connect(addr).with_timeout(Duration::from_secs(2));
+        let error = client.gated(chord_press()).unwrap_err();
+        assert!(is_unsupported_op(&error), "{error}");
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn a_0_1_host_is_never_sent_a_secondary_or_modified_press_as_a_legacy_invoke() {
+    use gpui_agent::protocol::KeyModifier;
+
+    // The legacy `invoke` spelling has no `button` and no `modifiers`, so
+    // the rewrite would silently deliver the wrong input: the client
+    // refuses instead of rewriting.
+    for op in [
+        Op::Press {
+            target: Some("save".into()),
+            x: None,
+            y: None,
+            within: None,
+            button: PressButton::Secondary,
+            modifiers: Vec::new(),
+            expect_fingerprint: None,
+        },
+        Op::Press {
+            target: Some("save".into()),
+            x: None,
+            y: None,
+            within: None,
+            button: PressButton::Primary,
+            modifiers: vec![KeyModifier::Ctrl],
+            expect_fingerprint: None,
+        },
+    ] {
+        assert!(op.legacy_invoke().is_none());
+    }
+    // An unmodified primary press still rewrites, exactly as before.
+    assert!(
+        Op::Press {
+            target: Some("save".into()),
+            x: None,
+            y: None,
+            within: None,
+            button: PressButton::Primary,
+            modifiers: Vec::new(),
+            expect_fingerprint: None,
+        }
+        .legacy_invoke()
+        .is_some()
+    );
+}
+
+#[test]
+fn unmodified_ops_need_no_new_capability() {
+    // An absent/primary button and an empty modifiers list are the
+    // pre-feature input exactly: `features()` is the pre-0.5 answer.
+    use gpui_agent::protocol::KeyModifier;
+
+    let plain_press = Op::Press {
+        target: Some("save".into()),
+        x: None,
+        y: None,
+        within: None,
+        button: PressButton::Primary,
+        modifiers: Vec::new(),
+        expect_fingerprint: None,
+    };
+    assert_eq!(plain_press.features(), vec!["press"]);
+    let plain_key = Op::Key {
+        target: "i".into(),
+        key: "a".into(),
+        delivery: gpui_agent::DeliveryMode::Semantic,
+        modifiers: Vec::new(),
+        expect_fingerprint: None,
+    };
+    assert_eq!(plain_key.features(), Vec::<&str>::new());
+    let modified_click = Op::Click {
+        target: "i".into(),
+        delivery: gpui_agent::DeliveryMode::Semantic,
+        modifiers: vec![KeyModifier::Alt],
+        expect_fingerprint: None,
+    };
+    assert_eq!(modified_click.features(), vec!["modifiers"]);
 }

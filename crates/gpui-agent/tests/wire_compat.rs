@@ -282,6 +282,8 @@ fn added_ops_keep_their_wire_names_and_omit_unset_fields() {
             x: None,
             y: None,
             within: None,
+            button: gpui_agent::protocol::PressButton::Primary,
+            modifiers: Vec::new(),
             expect_fingerprint: None,
         }),
         r#"{"v":2,"id":"1","op":"press","target":"save"}"#
@@ -360,4 +362,97 @@ fn float_fields_parse_from_integers_floats_and_null() {
     assert!(
         serde_json::from_str::<Request>(r#"{"v":2,"id":"1","op":"pinch","scale":"big"}"#).is_err()
     );
+}
+
+#[test]
+fn button_and_modifiers_are_absent_on_the_wire_when_unset_and_present_when_set() {
+    use gpui_agent::protocol::{KeyModifier, PressButton};
+    use gpui_agent::{Op, Request};
+
+    let line = |op: Op| serde_json::to_string(&Request::new("1", op)).unwrap();
+    // Unset: byte-identical to the pre-feature request, so a pre-feature
+    // host reads exactly the input it already knew.
+    assert_eq!(
+        line(Op::Key {
+            target: "input".into(),
+            key: "Enter".into(),
+            delivery: gpui_agent::DeliveryMode::Semantic,
+            modifiers: Vec::new(),
+            expect_fingerprint: None,
+        }),
+        r#"{"v":2,"id":"1","op":"key","target":"input","key":"Enter"}"#
+    );
+    // A primary button is the default and never appears on the wire.
+    assert_eq!(
+        line(Op::Press {
+            target: Some("save".into()),
+            x: None,
+            y: None,
+            within: None,
+            button: PressButton::Primary,
+            modifiers: Vec::new(),
+            expect_fingerprint: None,
+        }),
+        r#"{"v":2,"id":"1","op":"press","target":"save"}"#
+    );
+    // Set: both fields appear with their snake_case spellings.
+    assert_eq!(
+        line(Op::Press {
+            target: Some("save".into()),
+            x: None,
+            y: None,
+            within: None,
+            button: PressButton::Secondary,
+            modifiers: vec![KeyModifier::Ctrl],
+            expect_fingerprint: None,
+        }),
+        r#"{"v":2,"id":"1","op":"press","target":"save","button":"secondary","modifiers":["ctrl"]}"#
+    );
+    // Roundtrip: a secondary, modified press reads back exactly.
+    let req: Request = serde_json::from_str(
+        r#"{"v":2,"id":"1","op":"press","target":"save","button":"secondary","modifiers":["ctrl","shift"]}"#,
+    )
+    .unwrap();
+    let Op::Press {
+        button, modifiers, ..
+    } = req.op
+    else {
+        panic!("press op");
+    };
+    assert_eq!(button, PressButton::Secondary);
+    assert_eq!(modifiers, vec![KeyModifier::Ctrl, KeyModifier::Shift]);
+}
+
+#[test]
+fn wire_rejects_bad_button_and_modifier_spellings_repeats_and_null() {
+    use gpui_agent::Request;
+
+    for bad in [
+        // Unknown button spelling.
+        r#"{"v":2,"id":"1","op":"press","target":"save","button":"middle"}"#,
+        // Unknown modifier spelling.
+        r#"{"v":2,"id":"1","op":"key","target":"i","key":"a","modifiers":["super"]}"#,
+        // A repeat is a writing mistake, not input.
+        r#"{"v":2,"id":"1","op":"key","target":"i","key":"a","modifiers":["ctrl","ctrl"]}"#,
+        r#"{"v":2,"id":"1","op":"click","target":"i","modifiers":["shift","ctrl","shift"]}"#,
+        // Explicit null is refused, as it is for `assert.states`.
+        r#"{"v":2,"id":"1","op":"key","target":"i","key":"a","modifiers":null}"#,
+        r#"{"v":2,"id":"1","op":"press","target":"save","button":null}"#,
+        // Modifiers are strings, not the chord spelling of one string.
+        r#"{"v":2,"id":"1","op":"key","target":"i","key":"a","modifiers":"ctrl"}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Request>(bad).is_err(),
+            "{bad} must not parse"
+        );
+    }
+    // Absent and [] both mean no modifiers, on all three ops.
+    for good in [
+        r#"{"v":2,"id":"1","op":"key","target":"i","key":"a"}"#,
+        r#"{"v":2,"id":"1","op":"key","target":"i","key":"a","modifiers":[]}"#,
+        r#"{"v":2,"id":"1","op":"click","target":"i","modifiers":[]}"#,
+        r#"{"v":2,"id":"1","op":"press","target":"save","button":"primary"}"#,
+    ] {
+        serde_json::from_str::<Request>(good).unwrap_or_else(|err| panic!("{good}: {err}"));
+    }
 }

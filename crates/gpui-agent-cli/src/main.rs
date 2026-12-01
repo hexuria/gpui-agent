@@ -251,6 +251,14 @@ enum Command {
         /// Aim inside the target's frame, as `x,y` points from its top-left.
         #[arg(long, value_name = "X,Y", requires = "target")]
         within: Option<String>,
+        /// Which button presses. `secondary` (right-click / Control-click)
+        /// requires host feature `secondary_press`.
+        #[arg(long, default_value = "primary")]
+        button: gpui_agent::protocol::PressButton,
+        /// Hold a modifier for the press; repeat for a chord
+        /// (`--mod ctrl --mod shift`). Requires host feature `modifiers`.
+        #[arg(long = "mod", value_name = "MODIFIER")]
+        modifiers: Vec<gpui_agent::KeyModifier>,
         /// Refuse with `stale_target`, without pressing, unless the target's
         /// fingerprint (`snapshot --fingerprints`) is still this value.
         #[arg(long, value_name = "FINGERPRINT", requires = "target")]
@@ -349,6 +357,11 @@ enum Command {
         /// `semantic` (default) calls the handler. `virtual` synthesizes GPUI events.
         #[arg(long, default_value = "semantic")]
         delivery: DeliveryMode,
+        /// Hold a modifier for the click (a Control-click is the macOS
+        /// secondary click); repeat for a chord. Requires host feature
+        /// `modifiers`.
+        #[arg(long = "mod", value_name = "MODIFIER")]
+        modifiers: Vec<gpui_agent::KeyModifier>,
         /// Refuse with `stale_target`, without clicking, unless the target's
         /// fingerprint (`snapshot --fingerprints`) is still this value.
         #[arg(long, value_name = "FINGERPRINT")]
@@ -419,12 +432,17 @@ enum Command {
         #[arg(long, value_name = "FINGERPRINT")]
         expect_fingerprint: Option<u64>,
     },
-    /// Send a key (`Enter`, `Backspace`, `Left`, `Home`, …) to a widget. No modifiers (use `keybinding`).
+    /// Send a key (`Enter`, `Backspace`, `Left`, `Home`, …) to a widget,
+    /// with `--mod` for a chord (an app Action is `keybinding` instead).
     Key {
         target: String,
         key: String,
         #[arg(long, default_value = "semantic")]
         delivery: DeliveryMode,
+        /// Hold a modifier for the key; repeat for a chord
+        /// (`--mod ctrl --mod shift`). Requires host feature `modifiers`.
+        #[arg(long = "mod", value_name = "MODIFIER")]
+        modifiers: Vec<gpui_agent::KeyModifier>,
         /// Refuse with `stale_target`, without sending it, unless the
         /// target's fingerprint (`snapshot --fingerprints`) is still this value.
         #[arg(long, value_name = "FINGERPRINT")]
@@ -1110,6 +1128,8 @@ fn run() -> Result<()> {
             x,
             y,
             within,
+            button,
+            modifiers,
             expect_fingerprint,
         } => {
             let within = parse_within(within)?;
@@ -1120,6 +1140,8 @@ fn run() -> Result<()> {
                     x,
                     y,
                     within,
+                    button,
+                    modifiers,
                     expect_fingerprint,
                 },
                 read_back,
@@ -1234,6 +1256,7 @@ fn run() -> Result<()> {
         Command::Click {
             target,
             delivery,
+            modifiers,
             expect_fingerprint,
         } => {
             let expect_fingerprint = guard(Some(target.as_str()), expect_fingerprint)?;
@@ -1241,6 +1264,7 @@ fn run() -> Result<()> {
                 &Op::Click {
                     target,
                     delivery,
+                    modifiers,
                     expect_fingerprint,
                 },
                 read_back,
@@ -1327,6 +1351,7 @@ fn run() -> Result<()> {
             target,
             key,
             delivery,
+            modifiers,
             expect_fingerprint,
         } => {
             let expect_fingerprint = guard(Some(target.as_str()), expect_fingerprint)?;
@@ -1335,6 +1360,7 @@ fn run() -> Result<()> {
                     target,
                     key,
                     delivery,
+                    modifiers,
                     expect_fingerprint,
                 },
                 read_back,
@@ -2014,16 +2040,78 @@ mod tests {
     }
 
     #[test]
+    fn button_and_mod_flags_parse() {
+        use gpui_agent::protocol::{KeyModifier, PressButton};
+
+        let cli = Cli::try_parse_from([
+            "gpui-agent",
+            "press",
+            "todo-item-1",
+            "--button",
+            "secondary",
+            "--mod",
+            "ctrl",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Press {
+                button, modifiers, ..
+            } => {
+                assert_eq!(button, PressButton::Secondary);
+                assert_eq!(modifiers, vec![KeyModifier::Ctrl]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Defaults are the pre-feature input exactly.
+        let cli = Cli::try_parse_from(["gpui-agent", "press", "todo-item-1"]).unwrap();
+        match cli.command {
+            Command::Press {
+                button, modifiers, ..
+            } => {
+                assert_eq!(button, PressButton::Primary);
+                assert_eq!(modifiers.len(), 0);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // `--mod` repeats into a chord, on click and key too.
+        let cli = Cli::try_parse_from([
+            "gpui-agent",
+            "key",
+            "todo-input",
+            "a",
+            "--mod",
+            "ctrl",
+            "--mod",
+            "shift",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Key { modifiers, .. } => {
+                assert_eq!(modifiers, vec![KeyModifier::Ctrl, KeyModifier::Shift]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Unknown spellings fail at the CLI, before anything is sent.
+        assert!(Cli::try_parse_from(["gpui-agent", "press", "t", "--button", "middle"]).is_err());
+        assert!(Cli::try_parse_from(["gpui-agent", "key", "t", "a", "--mod", "super"]).is_err());
+    }
+
+    #[test]
     fn click_delivery_defaults_to_semantic() {
         let cli = Cli::try_parse_from(["gpui-agent", "click", "todo-add"]).unwrap();
         match cli.command {
             Command::Click {
                 target,
                 delivery,
+                modifiers,
                 expect_fingerprint,
             } => {
                 assert_eq!(target, "todo-add");
                 assert_eq!(delivery, DeliveryMode::Semantic);
+                assert_eq!(modifiers.len(), 0);
                 assert_eq!(expect_fingerprint, None);
             }
             other => panic!("unexpected {other:?}"),

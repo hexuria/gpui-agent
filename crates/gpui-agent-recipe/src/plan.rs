@@ -339,7 +339,8 @@ fn annotate(op: &Op, registry: &Registry) -> (Option<String>, Vec<Effect>, bool)
         Op::Screenshot { .. } => lookup("screenshot", registry),
         Op::Blob { .. } => lookup("blob", registry),
         // Registry schemas name the base wire op. Dynamic capability names
-        // such as `press_within` gate delivery only; they are not schemas.
+        // such as `press_within`, `secondary_press` and `modifiers` gate
+        // delivery only; they are not schemas.
         Op::Press { .. } => lookup("press", registry),
         Op::Scroll { .. } => lookup("scroll", registry),
         Op::Hover { .. } => lookup("hover", registry),

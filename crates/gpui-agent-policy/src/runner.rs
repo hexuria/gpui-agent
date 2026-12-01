@@ -894,6 +894,7 @@ pub fn op_for_decision(
             target: target()?,
             delivery,
             expect_fingerprint: None,
+            modifiers: Vec::new(),
         }),
         ActionKind::Type => gated(Op::Type {
             target: target()?,
@@ -912,6 +913,7 @@ pub fn op_for_decision(
             key: action.key()?.to_owned(),
             delivery,
             expect_fingerprint: None,
+            modifiers: Vec::new(),
         }),
         ActionKind::Keybinding => {
             let id = target()?;

@@ -377,8 +377,10 @@ pub fn handle_request_cached(
         other => {
             // Ops added after the first protocol 2 release are refused
             // here unless the host lists them, so every host answers an
-            // op it does not implement with the same stable error.
-            if let Some(feature) = other.feature() {
+            // op it does not implement with the same stable error. One
+            // op can need several features (`press` with both a
+            // secondary `button` and `modifiers`): every one is checked.
+            for feature in other.features() {
                 if !host.hello().features.iter().any(|f| f == feature) {
                     return Response::err(req.id, crate::protocol::unsupported_op(feature));
                 }

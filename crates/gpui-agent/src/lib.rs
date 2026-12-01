@@ -92,10 +92,11 @@ pub use ndjson::{line_is_blank, read_limited_line, read_limited_line_into, write
 pub use outline::{Outline, OutlineNode, OutlineOptions, outline};
 pub use protocol::{
     ASSERT_STATES_FEATURE, AssertSpec, CARET_SELECTION_FEATURE, DeliveryMode, DeviceInfo,
-    HelloAuth, HelloInfo, INVOKES_FEATURE, KeybindingScope, Op, PROTOCOL_OP_NAMES,
-    PROTOCOL_VERSION, PlatformKind, ReadBack, Request, Response, ScreenshotMode, SnapshotFormat,
-    SwipeDirection, SystemAction, TEXT_PLACEMENT_FEATURE, UNSUPPORTED_OP, is_protocol_op_name,
-    is_unsupported_op, unsupported_op,
+    HelloAuth, HelloInfo, INVOKES_FEATURE, KeyModifier, KeybindingScope, MODIFIERS_FEATURE, Op,
+    PRESS_WITHIN_FEATURE, PROTOCOL_OP_NAMES, PROTOCOL_VERSION, PlatformKind, PressButton, ReadBack,
+    Request, Response, SECONDARY_PRESS_FEATURE, ScreenshotMode, SnapshotFormat, SwipeDirection,
+    SystemAction, TEXT_PLACEMENT_FEATURE, UNSUPPORTED_OP, is_protocol_op_name, is_unsupported_op,
+    modifier_chord, unsupported_op,
 };
 pub use screenshot::{
     SCREENSHOT_BACKEND_SCREENCAPTURE, SCREENSHOT_UNAVAILABLE, TEST_PNG, accept_written_png,
