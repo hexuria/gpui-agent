@@ -1,17 +1,34 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
 The wire is additive — a pre-feature client never sends the `invokes` op, a pre-feature host refuses
 it with `unsupported_op`, and invoke calls to a host without a table pass to `dispatch` unchecked,
 exactly as before. The Rust API is breaking because `Op` stays exhaustive (the documented convention)
 while gaining `Op::Invokes`: a downstream `match` without a wildcard arm gains a variant to handle.
-The release also adds public invoke types rather than changing existing ones: `gpui_agent::invoke`'s
+The same convention makes `Op::Press`, `Op::Click` and `Op::Key` gaining `button` / `modifiers` and `Op::Type` gaining `placement` / `replace` breaking for struct literals (`button: PressButton::Primary`, `modifiers: Vec::new()`, the placement markers, or `..`), exactly as 0.5.0's fields were. The release also adds public invoke types rather than changing existing ones: `gpui_agent::invoke`'s
 `InvokeSpec`, `InvokeArg`, `InvokeArgType`, `InvokeEffect`, `check_invoke_args` and
 `invoke_table_json`, the `AgentHost::invokes` trait method (defaulted — no implementor breakage),
 `AgentClient::invoke_table`, `INVOKES_FEATURE`, and `gpui_agent_recipe`'s `merge_live_invokes`,
 `Registry::merge_live_table`, `registry_from_invoke_table`, `op_schema_from_invoke` and
 `schema_file_json_from_invoke_table`.
+
+- **Secondary press and input modifiers (#143).** `Op::Press`/`Op::LongPress`/`Op::Click` gain an
+  optional `button` (`primary` default, `secondary` for right-click / Control-click) and
+  `Op::Press`/`Op::Click`/`Op::Key` gain optional `modifiers`; both are capability-gated
+  (`secondary_press`, `modifiers` in `hello.features`), so a pre-feature host is never sent input it
+  would misread, and an explicit chord a host cannot deliver is refused rather than degraded to bare
+  keys. The todo reference host proves the shape honestly (Control-click maps to secondary press,
+  select-all chords implemented, unsupported chords refused), and recipes, `.wants`, the CLI, MCP
+  and the editor schema carry the same fields.
+- **Type placement, replacement and caret read-back.** `type` chooses where text lands with
+  marker-notation placements (`^` caret, `[`/`]` selection in `--view`-style notation), `replace`
+  selects an occurrence of old text and types over it, editable snapshots carry caret/selection
+  read-back with strict offsets, `assert --view` checks the marked-up editable value, and cursor
+  movement keys round out editing. Semantic and virtual delivery are both covered in the todo host.
+- **System UI in snapshot refs (#144).** `snapshot --refs` lists host system UI a platform surfaces
+  (the text-editing menu's fixed items) under the same short refs as app nodes, bounded so system
+  rows cannot crowd out the app's own refs; meaningful filtering is preserved for them.
 
 - **Per-app recipe schemas: `gpui-agent recipe schema`.** Prints `schemas/recipe.v1.schema.json`
   specialized for an app's invokes, so an editor or any JSON Schema validator can check an invoke
