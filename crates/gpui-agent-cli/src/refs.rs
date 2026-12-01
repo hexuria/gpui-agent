@@ -85,6 +85,7 @@ fn listed(node: &OutlineNode, sized: bool) -> bool {
     let shown = &node.node;
     shown.visible
         && (node.children_count.is_some()
+            || shown.states.iter().any(|state| state == "system")
             || ((!sized || has_size(shown))
                 && (shown.role != "generic" || !shown.name.is_empty() || shown.value.is_some())))
 }
@@ -334,9 +335,16 @@ mod tests {
         let mut headless = tree.clone();
         unsize(&mut headless.nodes);
         assert_eq!(render_tree(&headless).0, text);
-        // With geometry, a node that has none is off screen.
+        // With geometry, a node that has none is off screen. System UI is
+        // different: a native menu exists because the platform shows it, even
+        // where the platform does not expose its floating bounds.
         tree.nodes[0].children[0].bounds.w = 0.0;
         assert_eq!(render_tree(&tree).0, "@e1 scroll\n  @e2 note \"Row\"\n");
+        tree.nodes[0].children[0].states.push("system".into());
+        assert_eq!(
+            render_tree(&tree).0,
+            "@e1 button \"Save\"\n@e2 scroll\n  @e3 note \"Row\"\n"
+        );
 
         let root = std::env::temp_dir().join(format!("gpui-agent-refs-{}", std::process::id()));
         let addr: SocketAddr = "127.0.0.1:17421".parse().unwrap();
