@@ -165,28 +165,31 @@ pub fn run_plan(
         return Err(RunError::NeedsYes);
     }
 
-    let needs_preflight = plan.steps.iter().any(|step| step.op.feature().is_some());
+    let needs_preflight = plan.steps.iter().any(|step| !step.op.features().is_empty());
     if needs_preflight && !client.is_as_written() {
         let features = client.features().map_err(RunError::PreflightHello)?;
         let mut missing = Vec::new();
         for step in &plan.steps {
-            let Some(feature) = step.op.feature() else {
-                continue;
-            };
-            if features.iter().any(|listed| listed == feature) {
-                continue;
+            for feature in step.op.features() {
+                if features.iter().any(|listed| listed == feature) {
+                    continue;
+                }
+                // Capability-less 0.1 hosts receive the legacy invoke spelling
+                // where one exists. A host using this dispatcher advertises
+                // `screenshot_inline`; there a missing feature is a refusal, not
+                // a legacy rewrite. Field capabilities such as `press_within`,
+                // `secondary_press` and `modifiers` deliberately have no safe
+                // fallback.
+                if step.op.legacy_invoke().is_some()
+                    && !features.iter().any(|listed| listed == "screenshot_inline")
+                {
+                    continue;
+                }
+                let entry = format!("step `{}` needs `{feature}`", step.id);
+                if !missing.contains(&entry) {
+                    missing.push(entry);
+                }
             }
-            // Capability-less 0.1 hosts receive the legacy invoke spelling
-            // where one exists. A host using this dispatcher advertises
-            // `screenshot_inline`; there a missing feature is a refusal, not
-            // a legacy rewrite. Field capabilities such as `press_within`
-            // deliberately have no safe fallback.
-            if step.op.legacy_invoke().is_some()
-                && !features.iter().any(|listed| listed == "screenshot_inline")
-            {
-                continue;
-            }
-            missing.push(format!("step `{}` needs `{feature}`", step.id));
         }
         if !missing.is_empty() {
             return Err(RunError::Unsupported(missing.join("; ")));

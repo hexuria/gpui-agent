@@ -905,6 +905,30 @@ impl TodoApp {
         });
     }
 
+    /// A modified virtual input is refused, never delivered bare: the
+    /// GPUI keystroke/pointer path in this slice carries no modifiers
+    /// (SECURITY I1), so the honest answer is that virtual delivery of a
+    /// chord is not implemented here — semantic delivery is the store's.
+    /// Synthesizing arbitrary chords (a `cmd-q` is one) is a security
+    /// decision of its own and deliberately out of this slice.
+    #[cfg(feature = "embedded-host")]
+    fn refuse_modified_virtual(
+        modifiers: &[gpui_agent::KeyModifier],
+        op: &str,
+    ) -> Result<(), String> {
+        if modifiers.is_empty() {
+            return Ok(());
+        }
+        let chord = modifiers
+            .iter()
+            .map(|m| m.as_str())
+            .collect::<Vec<_>>()
+            .join("+");
+        Err(format!(
+            "virtual delivery of a modified {op} (`{chord}`) is not implemented: the GPUI input              path in this slice delivers bare keystrokes and primary clicks only, and a modifier              that cannot be delivered must not be dropped — use delivery=semantic"
+        ))
+    }
+
     /// Runs outside any update of the `TodoApp` entity (see
     /// `start_virtual_input`); borrow it only between dispatches.
     #[cfg(feature = "embedded-host")]
@@ -915,7 +939,10 @@ impl TodoApp {
         cx: &mut App,
     ) -> Result<gpui_agent::DispatchResult, String> {
         match op {
-            gpui_agent::Op::Click { target, .. } => {
+            gpui_agent::Op::Click {
+                target, modifiers, ..
+            } => {
+                Self::refuse_modified_virtual(modifiers, "click")?;
                 let (x, y) = Self::virtual_click(entity, target, window, cx)?;
                 Ok(gpui_agent::DispatchResult::json(serde_json::json!({
                     "delivery": "virtual",
@@ -969,7 +996,13 @@ impl TodoApp {
                     "path": "gpui.dispatch_keystroke"
                 })))
             }
-            gpui_agent::Op::Key { target, key, .. } => {
+            gpui_agent::Op::Key {
+                target,
+                key,
+                modifiers,
+                ..
+            } => {
+                Self::refuse_modified_virtual(modifiers, "key")?;
                 let keystroke = validate_then_click(
                     || parse_virtual_key(key),
                     || Self::virtual_focus(entity, target, window, cx),

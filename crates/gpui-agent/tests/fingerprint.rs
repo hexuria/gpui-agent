@@ -4,7 +4,9 @@
 //! optional field is omitted.
 
 use gpui_agent::dispatch::{DispatchResult, TreeCache};
-use gpui_agent::protocol::{DeliveryMode, HelloInfo, Op, PROTOCOL_VERSION, PlatformKind, Request};
+use gpui_agent::protocol::{
+    DeliveryMode, HelloInfo, Op, PROTOCOL_VERSION, PlatformKind, PressButton, Request,
+};
 use gpui_agent::tree::{UiNode, UiTree};
 use gpui_agent::{AgentHost, HelloAuth, handle_request_cached};
 
@@ -201,6 +203,7 @@ fn gated_click_dispatches_when_fingerprint_matches() {
             target: "add".into(),
             delivery: DeliveryMode::Semantic,
             expect_fingerprint: Some(fp),
+            modifiers: Vec::new(),
         }),
         None,
         None,
@@ -226,6 +229,7 @@ fn stale_target_blocks_dispatch_and_changes_nothing() {
             target: "add".into(),
             delivery: DeliveryMode::Semantic,
             expect_fingerprint: Some(fp),
+            modifiers: Vec::new(),
         }),
         None,
         None,
@@ -251,6 +255,8 @@ fn stale_press_blocks_dispatch_with_the_click_target_changed_error() {
         y: None,
         within: None,
         expect_fingerprint: None,
+        button: PressButton::Primary,
+        modifiers: Vec::new(),
     }
     .with_fingerprint(fp);
     assert_eq!(press.fingerprint_gate(), Some(("add", fp)));
@@ -279,6 +285,7 @@ fn target_gone_blocks_dispatch() {
             target: "add".into(),
             delivery: DeliveryMode::Semantic,
             expect_fingerprint: Some(fp),
+            modifiers: Vec::new(),
         }),
         None,
         None,

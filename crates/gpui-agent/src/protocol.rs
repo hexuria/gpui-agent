@@ -237,6 +237,135 @@ impl std::str::FromStr for ScreenshotMode {
     }
 }
 
+/// Which button a `press` delivers. `Primary` (default) is the v2
+/// behavior exactly; `Secondary` is the platform's secondary button
+/// (right-click, or Control-click where the platform maps it) and is
+/// capability-gated by `hello.features` entry `secondary_press`.
+///
+/// The field is additive on `press` only: absent or `"primary"` means
+/// the press every pre-feature host already delivers, so an old host
+/// that ignores the key still does exactly what was asked. A secondary
+/// press is different input — an old host would silently primary-press —
+/// so a client must not send it unless the host lists the feature.
+/// `click` stays button-less (it is a semantic activation, not a
+/// platform press) and `long_press` stays primary-only: a held secondary
+/// press has no portable meaning across the platforms the protocol
+/// spans, so it was deliberately left out of this slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "adding #[non_exhaustive] would break 0.3.0 callers' exhaustive matches"
+)]
+pub enum PressButton {
+    /// The platform's primary button (the default; pre-feature behavior).
+    #[default]
+    Primary,
+    /// The platform's secondary button (right-click / Control-click).
+    /// Requires host feature `secondary_press`.
+    Secondary,
+}
+
+impl PressButton {
+    /// The `snake_case` wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Secondary => "secondary",
+        }
+    }
+
+    /// `true` for [`PressButton::Primary`].
+    pub fn is_primary(&self) -> bool {
+        matches!(self, Self::Primary)
+    }
+
+    /// `true` for [`PressButton::Secondary`].
+    pub fn is_secondary(&self) -> bool {
+        matches!(self, Self::Secondary)
+    }
+}
+
+impl std::fmt::Display for PressButton {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for PressButton {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "primary" => Ok(Self::Primary),
+            "secondary" => Ok(Self::Secondary),
+            other => Err(format!(
+                "unknown button `{other}` (want primary or secondary)"
+            )),
+        }
+    }
+}
+
+/// One modifier key in a `modifiers` list on `press`, `click` or `key`.
+///
+/// The spellings are the portable four: `ctrl`, `shift`, `alt`, `cmd`.
+/// `cmd` is the platform command/meta key — macOS ⌘; a host on another
+/// platform maps it to its own meta key or refuses the feature, never
+/// silently drops it. Order in the list is insignificant; repeats are
+/// rejected on the wire. Non-empty lists are capability-gated by the
+/// `hello.features` entry `modifiers`: a pre-feature host ignores the
+/// key and would deliver the input *unmodified*, so a client must not
+/// send one unless the host lists the feature. An empty list or an
+/// absent field is exactly the pre-feature input and is not gated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "adding #[non_exhaustive] would break 0.3.0 callers' exhaustive matches"
+)]
+pub enum KeyModifier {
+    /// Control.
+    Ctrl,
+    /// Shift.
+    Shift,
+    /// Alt (Option on macOS).
+    Alt,
+    /// The platform command/meta key (⌘ on macOS).
+    Cmd,
+}
+
+impl KeyModifier {
+    /// Every modifier, in wire spelling order.
+    pub const ALL: [Self; 4] = [Self::Ctrl, Self::Shift, Self::Alt, Self::Cmd];
+
+    /// The `snake_case` wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ctrl => "ctrl",
+            Self::Shift => "shift",
+            Self::Alt => "alt",
+            Self::Cmd => "cmd",
+        }
+    }
+}
+
+impl std::fmt::Display for KeyModifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for KeyModifier {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|modifier| modifier.as_str() == s.trim().to_ascii_lowercase())
+            .ok_or_else(|| format!("unknown modifier `{s}` (want ctrl, shift, alt or cmd)"))
+    }
+}
+
 #[expect(
     clippy::trivially_copy_pass_by_ref,
     reason = "serde skip_serializing_if requires a &T signature"
@@ -367,6 +496,16 @@ pub enum Op {
         /// `semantic` (default) or `virtual` in-window events.
         #[serde(default, skip_serializing_if = "DeliveryMode::is_semantic")]
         delivery: DeliveryMode,
+        /// Modifier keys held for the click (`ctrl` click is how several
+        /// platforms spell a secondary click). Absent/empty is the
+        /// pre-feature click exactly; non-empty requires host feature
+        /// `modifiers`. Repeats and unknown spellings are wire errors.
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            deserialize_with = "modifiers::modifier_list"
+        )]
+        modifiers: Vec<KeyModifier>,
         /// M5 staleness gate: the host recomputes
         /// [`crate::tree::UiNode::fingerprint`] on the dispatch path; mismatch →
         /// `stale_target`, missing node → `target_gone`. Nothing
@@ -448,6 +587,19 @@ pub enum Op {
         /// `semantic` (default) or `virtual` in-window events.
         #[serde(default, skip_serializing_if = "DeliveryMode::is_semantic")]
         delivery: DeliveryMode,
+        /// Modifier keys held for the key, turning it into a chord
+        /// (`key: "a"`, `modifiers: ["ctrl"]` is Ctrl+A on the target).
+        /// Absent/empty is the pre-feature key exactly; non-empty requires
+        /// host feature `modifiers`. Repeats and unknown spellings are
+        /// wire errors. The confirm-gated `keybinding` op stays the safe
+        /// path for destructive chords: a host listing `modifiers` accepts
+        /// arbitrary chords on a target, so it lists it deliberately.
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            deserialize_with = "modifiers::modifier_list"
+        )]
+        modifiers: Vec<KeyModifier>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -601,6 +753,20 @@ pub enum Op {
         /// Absent means the target's centre. Requires host feature `press_within`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         within: Option<PointOffset>,
+        /// Which button presses. Omitted / `primary` is the pre-feature
+        /// press exactly. `secondary` (right-click / Control-click)
+        /// requires host feature `secondary_press`.
+        #[serde(default, skip_serializing_if = "PressButton::is_primary")]
+        button: PressButton,
+        /// Modifier keys held for the press. Absent/empty is the
+        /// pre-feature press exactly; non-empty requires host feature
+        /// `modifiers`. Repeats and unknown spellings are wire errors.
+        #[serde(
+            default,
+            skip_serializing_if = "Vec::is_empty",
+            deserialize_with = "modifiers::modifier_list"
+        )]
+        modifiers: Vec<KeyModifier>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -958,6 +1124,34 @@ mod points {
     }
 }
 
+/// The `modifiers` list on `press` / `click` / `key`: serde reads each
+/// entry as a [`KeyModifier`] (unknown spellings are the enum's own
+/// error) and rejects repeats, which no spellings of the same chord
+/// should need — `["ctrl", "ctrl"]` is a writing mistake, not input.
+/// Absent and `[]` both mean no modifiers; an explicit `null` is
+/// refused, as it is for `AssertSpec::states`.
+pub(crate) mod modifiers {
+    use serde::{Deserialize, Deserializer, de::Error};
+
+    use super::KeyModifier;
+
+    pub(super) fn modifier_list<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<KeyModifier>, D::Error> {
+        let list = Vec::<KeyModifier>::deserialize(deserializer)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for modifier in &list {
+            if !seen.insert(*modifier) {
+                return Err(D::Error::custom(format!(
+                    "modifiers lists `{}` twice",
+                    modifier.as_str()
+                )));
+            }
+        }
+        Ok(list)
+    }
+}
+
 pub(crate) mod integers {
     use serde::{Deserialize, Deserializer, de::Error};
 
@@ -1047,6 +1241,22 @@ pub const CARET_SELECTION_FEATURE: &str = "caret_selection";
 /// `hello.features` capability for the read-only `invokes` op: the host
 /// publishes a non-empty invoke table (see [`crate::invoke`]).
 pub const INVOKES_FEATURE: &str = "invokes";
+
+/// `hello.features` capability for `within` on `press` / `long_press`.
+/// A field capability, not an op: a pre-feature host ignores `within`
+/// and presses the centre, so it is gated separately from `press`.
+pub const PRESS_WITHIN_FEATURE: &str = "press_within";
+
+/// `hello.features` capability for `button: "secondary"` on `press`.
+/// A pre-feature host ignores `button` and delivers a *primary* press,
+/// so a secondary press must never be sent to a host that omits this.
+pub const SECONDARY_PRESS_FEATURE: &str = "secondary_press";
+
+/// `hello.features` capability for a non-empty `modifiers` list on
+/// `press`, `click` or `key`. A pre-feature host ignores `modifiers` and
+/// delivers the input *unmodified*, so a modified input must never be
+/// sent to a host that omits this.
+pub const MODIFIERS_FEATURE: &str = "modifiers";
 
 /// Every `op` tag the protocol speaks, in [`Op`] declaration order, with
 /// the `keybinding.list` wire alias next to its own op.
@@ -1442,6 +1652,7 @@ impl Op {
         Self::Click {
             target: target.into(),
             delivery: DeliveryMode::Semantic,
+            modifiers: Vec::new(),
             expect_fingerprint: None,
         }
     }
@@ -1451,6 +1662,7 @@ impl Op {
         Self::Click {
             target: target.into(),
             delivery: DeliveryMode::Virtual,
+            modifiers: Vec::new(),
             expect_fingerprint: None,
         }
     }
@@ -1483,6 +1695,7 @@ impl Op {
             target: target.into(),
             key: key.into(),
             delivery: DeliveryMode::Semantic,
+            modifiers: Vec::new(),
             expect_fingerprint: None,
         }
     }
@@ -1493,6 +1706,7 @@ impl Op {
             target: target.into(),
             key: key.into(),
             delivery: DeliveryMode::Virtual,
+            modifiers: Vec::new(),
             expect_fingerprint: None,
         }
     }
@@ -1503,10 +1717,14 @@ impl Op {
     pub fn with_fingerprint(self, fingerprint: u64) -> Self {
         match self {
             Self::Click {
-                target, delivery, ..
+                target,
+                delivery,
+                modifiers,
+                ..
             } => Self::Click {
                 target,
                 delivery,
+                modifiers,
                 expect_fingerprint: Some(fingerprint),
             },
             Self::Press {
@@ -1514,12 +1732,16 @@ impl Op {
                 x,
                 y,
                 within,
+                button,
+                modifiers,
                 ..
             } => Self::Press {
                 target,
                 x,
                 y,
                 within,
+                button,
+                modifiers,
                 expect_fingerprint: Some(fingerprint),
             },
             Self::Type {
@@ -1544,11 +1766,13 @@ impl Op {
                 target,
                 key,
                 delivery,
+                modifiers,
                 ..
             } => Self::Key {
                 target,
                 key,
                 delivery,
+                modifiers,
                 expect_fingerprint: Some(fingerprint),
             },
             other => other,
@@ -1667,9 +1891,26 @@ impl Op {
         out
     }
 
-    /// The `hello.features` string that gates this op, for ops added after
-    /// the first protocol 2 release. `None` for the original ops.
-    pub fn feature(&self) -> Option<&'static str> {
+    /// Every `hello.features` string a host must list for this op to be
+    /// sent as written, in a deterministic order. Empty for the original
+    /// protocol 2 ops in their pre-feature shape.
+    ///
+    /// One op can need several: `press` with `within`, a secondary
+    /// `button` and `modifiers` lists all three. The capability algebra
+    /// follows the `press_within` convention — a field capability implies
+    /// the op's base feature (a host cannot aim a press it cannot
+    /// deliver, nor secondary-press what it cannot press), so `press`
+    /// itself appears only when no press superset is already required.
+    /// `modifiers` implies nothing: it spans `press`, `click` and `key`,
+    /// so it is always listed on its own.
+    ///
+    /// Gating is exactly the additive fields: an absent/`primary` button
+    /// and an absent/empty modifiers list need nothing new, because a
+    /// pre-feature host ignoring them still does precisely what was
+    /// asked. The `assert`/`wait_until` precedence is the historical one
+    /// — `assert_states` wins over `caret_selection` when both apply —
+    /// kept so existing recipes gate exactly as before.
+    pub fn features(&self) -> Vec<&'static str> {
         let stateful = match self {
             Self::Assert { spec } | Self::WaitUntil { spec, .. } => {
                 spec.state.is_some() || !spec.states.is_empty()
@@ -1677,35 +1918,72 @@ impl Op {
             _ => false,
         };
         if stateful {
-            return Some(ASSERT_STATES_FEATURE);
+            return vec![ASSERT_STATES_FEATURE];
         }
         if matches!(self, Self::Assert { spec } | Self::WaitUntil { spec, .. } if spec.view.is_some())
         {
-            return Some(CARET_SELECTION_FEATURE);
+            return vec![CARET_SELECTION_FEATURE];
         }
-        Some(match self {
-            Self::Screenshot { inline: true, .. } => "screenshot_inline",
+        match self {
+            Self::Screenshot { inline: true, .. } => vec!["screenshot_inline"],
             Self::Press {
-                within: Some(_), ..
+                within,
+                button,
+                modifiers,
+                ..
+            } => {
+                let mut out = Vec::with_capacity(3);
+                if within.is_some() {
+                    out.push(PRESS_WITHIN_FEATURE);
+                }
+                if button.is_secondary() {
+                    out.push(SECONDARY_PRESS_FEATURE);
+                }
+                if out.is_empty() {
+                    out.push("press");
+                }
+                if !modifiers.is_empty() {
+                    out.push(MODIFIERS_FEATURE);
+                }
+                out
             }
-            | Self::LongPress {
-                within: Some(_), ..
-            } => "press_within",
-            Self::Press { .. } => "press",
-            Self::Scroll { .. } => "scroll",
-            Self::Hover { .. } => "hover",
-            Self::Drag { .. } => "drag",
-            Self::Swipe { .. } => "swipe",
-            Self::LongPress { .. } => "long_press",
-            Self::Pinch { .. } => "pinch",
-            Self::Viewport { .. } => "viewport",
-            Self::Replace { .. } => TEXT_PLACEMENT_FEATURE,
-            Self::Type { placement, .. } if !placement.is_default() => TEXT_PLACEMENT_FEATURE,
-            Self::Paste { .. } => "paste",
-            Self::System { action, .. } => action.feature(),
-            Self::Invokes => INVOKES_FEATURE,
-            _ => return None,
-        })
+            Self::LongPress { within, .. } => {
+                if within.is_some() {
+                    vec![PRESS_WITHIN_FEATURE]
+                } else {
+                    vec!["long_press"]
+                }
+            }
+            Self::Click { modifiers, .. } | Self::Key { modifiers, .. } => {
+                if modifiers.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![MODIFIERS_FEATURE]
+                }
+            }
+            Self::Scroll { .. } => vec!["scroll"],
+            Self::Hover { .. } => vec!["hover"],
+            Self::Drag { .. } => vec!["drag"],
+            Self::Swipe { .. } => vec!["swipe"],
+            Self::Pinch { .. } => vec!["pinch"],
+            Self::Viewport { .. } => vec!["viewport"],
+            Self::Replace { .. } => vec![TEXT_PLACEMENT_FEATURE],
+            Self::Type { placement, .. } if !placement.is_default() => {
+                vec![TEXT_PLACEMENT_FEATURE]
+            }
+            Self::Paste { .. } => vec!["paste"],
+            Self::System { action, .. } => vec![action.feature()],
+            Self::Invokes => vec![INVOKES_FEATURE],
+            _ => Vec::new(),
+        }
+    }
+
+    /// The first of [`Self::features`], for callers that only need to
+    /// know whether the op is capability-gated at all. Gates that decide
+    /// whether to *send* the op use [`Self::features`] so no required
+    /// capability is skipped.
+    pub fn feature(&self) -> Option<&'static str> {
+        self.features().into_iter().next()
     }
 
     /// The `invoke` spelling hosts built against gpui-agent 0.1 (the nsh
@@ -1721,16 +1999,28 @@ impl Op {
         }
         let text = |value: &Option<String>| value.clone().map(serde_json::Value::from);
         let num = |value: &Option<f64>| value.map(serde_json::Value::from);
-        let (name, args) = match self {
-            // A 0.1 host has no fingerprint gate on `invoke`: a guarded
-            // press is refused rather than sent without its guard.
-            Self::Press {
-                expect_fingerprint: Some(_),
-                ..
+        // A 0.1 host has no fingerprint gate on `invoke`: a guarded
+        // press is refused rather than sent without its guard. The
+        // same for the field capabilities — a 0.1 `invoke press` has
+        // no `within`, no `button` and no `modifiers`, so the rewrite
+        // would silently deliver the wrong input.
+        if let Self::Press {
+            expect_fingerprint,
+            within,
+            button,
+            modifiers,
+            ..
+        } = self
+        {
+            if expect_fingerprint.is_some()
+                || within.is_some()
+                || button.is_secondary()
+                || !modifiers.is_empty()
+            {
+                return None;
             }
-            | Self::Press {
-                within: Some(_), ..
-            } => return None,
+        }
+        let (name, args) = match self {
             Self::Press {
                 target,
                 x,
@@ -1978,6 +2268,7 @@ mod tests {
                     target: "x".into(),
                     delivery: DeliveryMode::Semantic,
                     expect_fingerprint: None,
+                    modifiers: Vec::new(),
                 },
                 "expect_fingerprint",
             ),
@@ -2005,6 +2296,7 @@ mod tests {
                     key: "Enter".into(),
                     delivery: DeliveryMode::Semantic,
                     expect_fingerprint: None,
+                    modifiers: Vec::new(),
                 },
                 "expect_fingerprint",
             ),
@@ -2015,6 +2307,8 @@ mod tests {
                     y: None,
                     within: None,
                     expect_fingerprint: None,
+                    button: PressButton::Primary,
+                    modifiers: Vec::new(),
                 },
                 "expect_fingerprint",
             ),

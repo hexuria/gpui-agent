@@ -80,10 +80,12 @@ The release also adds public invoke types rather than changing existing ones: `g
 
 ## 0.5.0
 
-The recipe wire is unchanged for recipes that use neither `within` nor the new recipe features: they
+The recipe wire is unchanged for recipes that use neither `within` nor the new input fields: they
 validate and run as before, with the same plan fingerprint. The Rust API is breaking because
-`Op::Press` and `Op::LongPress` have a new public field in the combined release: struct literals need
-`within: None`, and exhaustive matches need `..`.
+`Op::Press` and `Op::LongPress` have a new public field in the combined release and `Op::Press`,
+`Op::Click` and `Op::Key` gain `button` / `modifiers`: struct literals need `within: None` /
+`button: PressButton::Primary` / `modifiers: Vec::new()`, and exhaustive matches need `..`. `Op`'s
+`feature()` helper is joined by `features()`, the multi-capability answer gating now reads.
 
 - **Bounded scroll-until.** `.wants` gains `scroll <target> --dy <n> [--dx <n>]`, the JSON `scroll`
   op it already had. JSON and `.wants` gain `scroll_until` (`scroll_until <container> <pattern>
@@ -101,6 +103,30 @@ validate and run as before, with the same plan fingerprint. The Rust API is brea
   once and refuses the whole run, listing every step whose missing feature has no safe legacy spelling;
   nothing after `hello` reaches the host. `AgentClient::as_written()` deliberately skips all local
   refusals, including that preflight, and would send `within` to an older host exactly as written.
+- **Secondary press and key modifiers.** `press` gains optional `button` (`"primary"` default,
+  `"secondary"` — right-click / Control-click, gated on the new `secondary_press` `hello.features`
+  capability) and `press`, `click` and `key` gain optional `modifiers` (a list of the portable
+  spellings `ctrl`, `shift`, `alt`, `cmd`, gated on the new `modifiers` capability; repeats and
+  unknown spellings are wire errors, explicit `null` is refused). Both are additive field
+  capabilities in the `within` pattern: absent/primary/empty is byte-identical to the pre-feature
+  wire and gates nothing, because a pre-feature host ignoring the key still does exactly what was
+  asked, while the non-default shape is *different input* and is refused unless the host lists the
+  feature. One op can need several capabilities at once — `Op::features` (plural) is the answer
+  gating, the recipe preflight and the shared dispatch now read — and `AgentClient`'s refusal names
+  the missing capability and the protocol boundary, as `press_within`'s does. The legacy `invoke`
+  rewrite refuses a secondary or modified press rather than delivering it bare. `click` stays
+  button-less (a semantic activation, not a platform press) and `long_press` stays primary-only: a
+  held secondary press has no portable meaning across the platforms the protocol spans. Virtual
+  delivery carries no modifiers in this slice — a modified virtual input is refused rather than
+  dropped (SECURITY I1 is unchanged: synthesizing arbitrary chords is a security decision of its
+  own). `.wants` gains `press --button secondary` and repeatable `--mod <ctrl|shift|alt|cmd>` on
+  `press` / `click` / `key` (repeated flags and misuse on other ops are refused), the CLI gains the
+  same `--button` / `--mod` flags, the MCP `press` / `click` / `key` tools accept the fields, and
+  both schema copies admit them (parity-pinned). The todo host is the reference implementation: it
+  lists both capabilities, maps Control-click to the secondary press (the macOS mapping), answers a
+  secondary press on a todo item with the menu its actions would fill plus an event-ring entry,
+  implements the select-all chord (`ctrl+a` / `cmd+a`) on the draft input, and refuses every other
+  chord instead of delivering the bare input.
 - **Numeric params.** JSON numeric recipe fields `x`, `y`, `within.x`, `within.y`, `dx`, `dy`,
   `duration_ms`, `key_delay_ms`, and `max_steps` may be exactly `$param` (JSON only; `.wants` numeric flags remain literal numbers); the value is bound before
   the field's numeric validation and is still checked as finite, integral where required, and in range.

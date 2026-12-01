@@ -164,8 +164,8 @@ pub(crate) fn tools() -> Vec<Value> {
         ),
         tool(
             "click",
-            "Activate a widget by stable id. delivery=semantic (default) calls the handler; delivery=virtual synthesizes in-window GPUI pointer events (never OS HID).",
-            with_no_read_back(input_schema_with_delivery(&["target"])),
+            "Activate a widget by stable id, with `modifiers` ([ctrl,shift,alt,cmd] entries) for a modified click — a ctrl click is the macOS secondary click; needs the host feature `modifiers`. delivery=semantic (default) calls the handler; delivery=virtual synthesizes in-window GPUI pointer events (never OS HID).",
+            with_no_read_back(with_modifiers(input_schema_with_delivery(&["target"]))),
         ),
         tool(
             "type",
@@ -198,9 +198,9 @@ pub(crate) fn tools() -> Vec<Value> {
         ),
         tool(
             "press",
-            "Press (tap) a node by id, or a point with x and y, as the platform delivers it. Fails when the target is hidden, disabled or covered. Needs the host feature `press`.",
+            "Press (tap) a node by id, or a point with x and y, as the platform delivers it. Fails when the target is hidden, disabled or covered. Needs the host feature `press`. button=secondary is the platform's secondary press (right-click / Control-click, host feature `secondary_press`); modifiers holds [ctrl,shift,alt,cmd] entries during the press (host feature `modifiers`).",
             with_no_read_back(
-                json!({ "type": "object", "properties": { "target": { "type": "string" }, "x": { "type": "number" }, "y": { "type": "number" } }, "required": [] }),
+                json!({ "type": "object", "properties": { "target": { "type": "string" }, "x": { "type": "number" }, "y": { "type": "number" }, "button": { "type": "string", "enum": ["primary", "secondary"] }, "modifiers": { "type": "array", "items": { "type": "string", "enum": ["ctrl", "shift", "alt", "cmd"] }, "uniqueItems": true } }, "required": [] }),
             ),
         ),
         tool(
@@ -512,6 +512,17 @@ fn input_schema_with_delivery(required: &[&str]) -> Value {
     schema
 }
 
+/// Adds the `modifiers` chord list to a click/key schema.
+fn with_modifiers(mut schema: Value) -> Value {
+    schema["properties"]["modifiers"] = json!({
+        "type": "array",
+        "items": { "type": "string", "enum": ["ctrl", "shift", "alt", "cmd"] },
+        "uniqueItems": true,
+        "description": "Modifier keys held for the input. Requires host feature `modifiers`."
+    });
+    schema
+}
+
 /// Read-back is on by default for target actions; `no_read_back: true`
 /// skips the before/after snapshots.
 fn with_no_read_back(mut schema: Value) -> Value {
@@ -674,6 +685,29 @@ fn tool_error_text(error: String) -> String {
     fail(CallFailure::with_code(error, code, None))
 }
 
+/// The `modifiers` argument as protocol modifiers; spelling mistakes
+/// and repeats fail here rather than on the wire.
+fn parse_modifiers(args: &Value) -> Result<Vec<gpui_agent::KeyModifier>, String> {
+    let mut out = Vec::new();
+    let Some(list) = args.get("modifiers") else {
+        return Ok(out);
+    };
+    let items = list
+        .as_array()
+        .ok_or_else(|| "modifiers must be an array".to_string())?;
+    for item in items {
+        let raw = item
+            .as_str()
+            .ok_or_else(|| "modifiers entries are strings".to_string())?;
+        let modifier: gpui_agent::KeyModifier = raw.parse().map_err(|err: String| err)?;
+        if out.contains(&modifier) {
+            return Err(format!("modifiers lists `{modifier}` twice"));
+        }
+        out.push(modifier);
+    }
+    Ok(out)
+}
+
 fn parse_delivery(args: &Value) -> Result<DeliveryMode, String> {
     match args.get("delivery") {
         None => Ok(DeliveryMode::Semantic),
@@ -769,6 +803,7 @@ fn call_tool(
             let op = Op::Click {
                 target: args.string("target")?,
                 delivery: parse_delivery(&args)?,
+                modifiers: parse_modifiers(&args)?,
                 expect_fingerprint: expect_fingerprint(&args)?,
             };
             client.act(&op, read_back(&args)).map_err(fail)?
@@ -821,6 +856,7 @@ fn call_tool(
                 target: args.string("target")?,
                 key: args.string("key")?,
                 delivery: parse_delivery(&args)?,
+                modifiers: parse_modifiers(&args)?,
                 expect_fingerprint: expect_fingerprint(&args)?,
             };
             client.act(&op, read_back(&args)).map_err(fail)?
@@ -1579,6 +1615,28 @@ impl ArgsExt for Value {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn parse_modifiers_accepts_spellings_and_refuses_mistakes() {
+        use gpui_agent::protocol::KeyModifier;
+
+        let args = serde_json::json!({"modifiers": ["ctrl", "shift"]});
+        assert_eq!(
+            parse_modifiers(&args).unwrap(),
+            vec![KeyModifier::Ctrl, KeyModifier::Shift]
+        );
+        // Absent is no modifiers.
+        assert_eq!(parse_modifiers(&serde_json::json!({})).unwrap().len(), 0);
+        // Repeats, unknown spellings and non-arrays are refused before the wire.
+        for bad in [
+            serde_json::json!({"modifiers": ["ctrl", "ctrl"]}),
+            serde_json::json!({"modifiers": ["super"]}),
+            serde_json::json!({"modifiers": "ctrl"}),
+            serde_json::json!({"modifiers": [1]}),
+        ] {
+            assert!(parse_modifiers(&bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn mcp_tools_are_generic_protocol_ops() {

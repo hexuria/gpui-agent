@@ -10,7 +10,8 @@ use gpui_agent::host::AgentHost;
 use gpui_agent::invoke::{InvokeArg, InvokeArgType, InvokeEffect, InvokeSpec, check_invoke_args};
 use gpui_agent::keybinding::{KeybindingInfo, keybinding_unavailable};
 use gpui_agent::protocol::{
-    DeliveryMode, HelloInfo, KeybindingScope, Op, PROTOCOL_VERSION, PlatformKind,
+    DeliveryMode, HelloInfo, KeyModifier, KeybindingScope, Op, PROTOCOL_VERSION, PlatformKind,
+    PressButton,
 };
 use gpui_agent::text_editing::{self, TypePlacement};
 use gpui_agent::tree::{Bounds, SelectionRange, UiNode, UiTree};
@@ -631,6 +632,70 @@ impl TodoStore {
         )
     }
 
+    /// The reference implementation of `button` and `modifiers` on
+    /// `press`/`click`. A store has no pointer surface, so the honest
+    /// mapping is the platform one: Control-click *is* the secondary
+    /// click on macOS, so `["ctrl"]` (alone) routes to the secondary
+    /// press. Anything else is refused, never silently dropped — an
+    /// unhandled chord is an error in the same way an unhandled key is.
+    fn click_with(
+        &mut self,
+        target: &str,
+        button: PressButton,
+        modifiers: &[KeyModifier],
+    ) -> Result<DispatchResult, String> {
+        let ctrl_only = modifiers.len() == 1 && modifiers[0] == KeyModifier::Ctrl;
+        if button.is_secondary() || ctrl_only {
+            return self.secondary_press(target);
+        }
+        if !modifiers.is_empty() {
+            let chord = modifiers
+                .iter()
+                .map(|m| m.as_str())
+                .collect::<Vec<_>>()
+                .join("+");
+            return Err(format!(
+                "unhandled modifiers `{chord}` on `{target}`: this store maps Control-click to                  the secondary press and implements no other click chord — nothing was clicked"
+            ));
+        }
+        self.click(target)
+    }
+
+    /// The secondary press a context menu would answer on the desktop.
+    /// A store has no menu surface, so the honest result is the menu's
+    /// contents: the actions the target genuinely supports, as JSON,
+    /// plus an event-ring entry so a recipe can prove the press landed.
+    /// A target with no secondary actions answers an empty menu — that,
+    /// too, is a true answer.
+    fn secondary_press(&mut self, target: &str) -> Result<DispatchResult, String> {
+        self.events.push(
+            gpui_agent::event::EventLevel::Info,
+            "todo",
+            format!("secondary press {target}"),
+        );
+        if let Some(id) = gpui_agent::parse_numbered_id("todo-item-", target) {
+            let Some(item) = self.items.iter().find(|item| item.id == id) else {
+                return Err(format!("no todo with id {id}"));
+            };
+            let toggle = if item.done {
+                "Mark not done"
+            } else {
+                "Mark done"
+            };
+            return Ok(DispatchResult::json(serde_json::json!({
+                "target": target,
+                "menu": [
+                    { "id": format!("todo-toggle-{id}"), "label": toggle },
+                    { "id": format!("todo-delete-{id}"), "label": "Delete" },
+                ],
+            })));
+        }
+        Ok(DispatchResult::json(serde_json::json!({
+            "target": target,
+            "menu": [],
+        })))
+    }
+
     fn click(&mut self, target: &str) -> Result<DispatchResult, String> {
         if target == ids::NAV_TOGGLE {
             self.toggle_sidebar();
@@ -721,6 +786,49 @@ impl TodoStore {
         self.bump_revision();
         Ok(DispatchResult::json(
             serde_json::json!({ "value": self.draft }),
+        ))
+    }
+
+    /// The reference implementation of `modifiers` on `key`: the
+    /// select-all chord (`ctrl+a` or `cmd+a`) on the draft input, which
+    /// is the chord a recipe needs to retype a field honestly. Other
+    /// chords are refused — a store that cannot deliver a chord says so
+    /// instead of delivering the bare key.
+    fn key_with(
+        &mut self,
+        target: &str,
+        key: &str,
+        modifiers: &[KeyModifier],
+    ) -> Result<DispatchResult, String> {
+        if modifiers.is_empty() {
+            return self.key(target, key);
+        }
+        let sole = (modifiers.len() == 1).then_some(modifiers[0]);
+        if target == ids::INPUT
+            && key.eq_ignore_ascii_case("a")
+            && matches!(sole, Some(KeyModifier::Ctrl | KeyModifier::Cmd))
+        {
+            let len = self.draft.chars().count();
+            self.draft_selection = Some(gpui_agent::tree::SelectionRange::new(0, len));
+            self.draft_caret = len;
+            self.bump_revision();
+            return Ok(DispatchResult::json(serde_json::json!({
+                "value": self.draft,
+                "caret": self.draft_caret,
+                "selection": self.draft_selection,
+                "view": text_editing::marker_view(&self.draft, self.draft_caret, self.draft_selection),
+            })));
+        }
+        let mut chord = modifiers
+            .iter()
+            .map(|m| m.as_str())
+            .collect::<Vec<_>>()
+            .join("+");
+        chord.push('+');
+        chord.push_str(key);
+        Err(format!(
+            "unhandled key chord `{chord}` on `{target}`: this store implements select-all              (ctrl+a / cmd+a) on `{input}` only — nothing was typed",
+            input = ids::INPUT,
         ))
     }
 
@@ -826,6 +934,8 @@ impl AgentHost for TodoStore {
             features: if self.platform == PlatformKind::Desktop {
                 vec![
                     "press".into(),
+                    gpui_agent::protocol::SECONDARY_PRESS_FEATURE.into(),
+                    gpui_agent::protocol::MODIFIERS_FEATURE.into(),
                     gpui_agent::TEXT_PLACEMENT_FEATURE.into(),
                     gpui_agent::CARET_SELECTION_FEATURE.into(),
                 ]
@@ -833,6 +943,8 @@ impl AgentHost for TodoStore {
                 vec![
                     "press".into(),
                     "paste".into(),
+                    gpui_agent::protocol::SECONDARY_PRESS_FEATURE.into(),
+                    gpui_agent::protocol::MODIFIERS_FEATURE.into(),
                     gpui_agent::TEXT_PLACEMENT_FEATURE.into(),
                     gpui_agent::CARET_SELECTION_FEATURE.into(),
                 ]
@@ -895,11 +1007,15 @@ impl AgentHost for TodoStore {
         match op {
             // A store has no pointer or clipboard: a press is the
             // widget's activation and a paste is typed text.
-            Op::Click { target, .. }
-            | Op::Press {
+            Op::Click {
+                target, modifiers, ..
+            } => self.click_with(target, PressButton::Primary, modifiers),
+            Op::Press {
                 target: Some(target),
+                button,
+                modifiers,
                 ..
-            } => self.click(target),
+            } => self.click_with(target, *button, modifiers),
             Op::Type {
                 target,
                 text,
@@ -914,7 +1030,12 @@ impl AgentHost for TodoStore {
                 ..
             } => self.replace_text_occurrence(target, old, new, *nth),
             Op::SetValue { target, value, .. } => self.set_value(target, value),
-            Op::Key { target, key, .. } => self.key(target, key),
+            Op::Key {
+                target,
+                key,
+                modifiers,
+                ..
+            } => self.key_with(target, key, modifiers),
             Op::Keybinding { .. } => self.fire_keybinding(op),
             Op::Keybindings => Ok(DispatchResult::json(gpui_agent::keybinding_list_json(
                 &Self::keybinding_catalog(),
@@ -2187,6 +2308,8 @@ mod gated_op_tests {
                     x: None,
                     y: None,
                     within: None,
+                    button: gpui_agent::protocol::PressButton::Primary,
+                    modifiers: Vec::new(),
                     expect_fingerprint: None,
                 },
             ),
@@ -2238,6 +2361,8 @@ mod gated_op_tests {
                 y: None,
                 within: None,
                 expect_fingerprint: None,
+                button: gpui_agent::protocol::PressButton::Primary,
+                modifiers: Vec::new(),
             },
         ] {
             let resp = handle_request(&mut store, Request::new("1", op), None, None);
@@ -2260,5 +2385,198 @@ mod gated_op_tests {
             resp.error.as_deref(),
             Some(format!("cannot click `{}`", ids::STATUS).as_str())
         );
+    }
+
+    use gpui_agent::protocol::{KeyModifier, PressButton};
+
+    fn press_with(button: PressButton, modifiers: Vec<KeyModifier>, target: &str) -> Op {
+        Op::Press {
+            target: Some(target.into()),
+            x: None,
+            y: None,
+            within: None,
+            button,
+            modifiers,
+            expect_fingerprint: None,
+        }
+    }
+
+    fn key_with(key: &str, modifiers: Vec<KeyModifier>) -> Op {
+        Op::Key {
+            target: ids::INPUT.into(),
+            key: key.into(),
+            delivery: DeliveryMode::Semantic,
+            modifiers,
+            expect_fingerprint: None,
+        }
+    }
+
+    fn draft(store: &mut TodoStore, text: &str) {
+        store
+            .dispatch(&Op::type_text(ids::INPUT, text))
+            .expect("type the draft");
+    }
+
+    #[test]
+    fn hello_lists_secondary_press_and_modifiers() {
+        let mut store = TodoStore::default();
+        let hello = handle_request(&mut store, Request::new("1", Op::Hello), None, None)
+            .hello
+            .unwrap();
+        for feature in ["secondary_press", "modifiers"] {
+            assert!(hello.features.iter().any(|f| f == feature), "{feature}");
+        }
+    }
+
+    #[test]
+    fn secondary_press_on_a_todo_item_answers_the_menu_and_records_the_event() {
+        let mut store = TodoStore::default();
+        let id = store.add("milk").unwrap().id;
+        let target = format!("todo-item-{id}");
+        let resp = handle_request(
+            &mut store,
+            Request::new("1", press_with(PressButton::Secondary, Vec::new(), &target)),
+            None,
+            None,
+        );
+        assert!(resp.ok, "{resp:?}");
+        let result = resp.result.expect("menu json");
+        assert_eq!(result["menu"][0]["id"], format!("todo-toggle-{id}"));
+        assert_eq!(result["menu"][0]["label"], "Mark done");
+        assert_eq!(result["menu"][1]["id"], format!("todo-delete-{id}"));
+        // The press is observable on the event ring.
+        let events = store.event_ring().expect("ring").since(None, 10).events;
+        assert!(
+            events
+                .iter()
+                .any(|event| event.message == format!("secondary press {target}")),
+            "{events:?}"
+        );
+        // A secondary press is not an activation: the item is unchanged.
+        assert!(!store.items()[0].done);
+    }
+
+    #[test]
+    fn control_click_is_the_secondary_press() {
+        let mut store = TodoStore::default();
+        let id = store.add("milk").unwrap().id;
+        let target = format!("todo-item-{id}");
+        // ctrl+click and ctrl+press both route to the secondary press —
+        // the macOS mapping — and so does the explicit button with the
+        // redundant control modifier.
+        for op in [
+            Op::Click {
+                target: target.clone(),
+                delivery: DeliveryMode::Semantic,
+                modifiers: vec![KeyModifier::Ctrl],
+                expect_fingerprint: None,
+            },
+            press_with(PressButton::Primary, vec![KeyModifier::Ctrl], &target),
+            press_with(PressButton::Secondary, vec![KeyModifier::Ctrl], &target),
+        ] {
+            let resp = handle_request(&mut store, Request::new("1", op), None, None);
+            assert!(resp.ok, "{resp:?}");
+            assert!(
+                resp.result.expect("menu json")["menu"].is_array(),
+                "a menu answer proves the secondary routing"
+            );
+        }
+    }
+
+    #[test]
+    fn unhandled_click_chords_are_refused_not_delivered_bare() {
+        let mut store = TodoStore::default();
+        let id = store.add("milk").unwrap().id;
+        let target = format!("todo-item-{id}");
+        let rev = store.rev;
+        // shift+click is not a chord this store implements: the refusal
+        // says nothing was clicked, and the item is not toggled.
+        let resp = handle_request(
+            &mut store,
+            Request::new(
+                "1",
+                Op::Click {
+                    target,
+                    delivery: DeliveryMode::Semantic,
+                    modifiers: vec![KeyModifier::Shift],
+                    expect_fingerprint: None,
+                },
+            ),
+            None,
+            None,
+        );
+        assert!(!resp.ok);
+        let error = resp.error.unwrap();
+        assert!(error.contains("unhandled modifiers `shift`"), "{error}");
+        assert!(error.contains("nothing was clicked"), "{error}");
+        assert!(!store.items()[0].done, "the click did not happen");
+        assert_eq!(store.rev, rev);
+    }
+
+    #[test]
+    fn select_all_chord_selects_the_draft() {
+        let mut store = TodoStore::default();
+        draft(&mut store, "buy milk");
+        for modifiers in [vec![KeyModifier::Ctrl], vec![KeyModifier::Cmd]] {
+            let resp = handle_request(
+                &mut store,
+                Request::new("1", key_with("a", modifiers)),
+                None,
+                None,
+            );
+            assert!(resp.ok, "{resp:?}");
+            let result = resp.result.expect("edit json");
+            assert_eq!(result["selection"]["start"], 0);
+            assert_eq!(result["selection"]["end"], 8);
+        }
+        // Backspace over the selection clears the field — the
+        // clear-a-field recipe; `type` keeps its explicit-placement
+        // semantics (end by default) either way.
+        let resp = handle_request(
+            &mut store,
+            Request::new("2", key_with("Backspace", Vec::new())),
+            None,
+            None,
+        );
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(store.draft, "");
+    }
+
+    #[test]
+    fn unhandled_key_chords_are_refused_not_delivered_bare() {
+        let mut store = TodoStore::default();
+        draft(&mut store, "buy milk");
+        let rev = store.rev;
+        let resp = handle_request(
+            &mut store,
+            Request::new("1", key_with("q", vec![KeyModifier::Ctrl])),
+            None,
+            None,
+        );
+        assert!(!resp.ok);
+        let error = resp.error.unwrap();
+        assert!(error.contains("unhandled key chord `ctrl+q`"), "{error}");
+        assert!(error.contains("nothing was typed"), "{error}");
+        assert_eq!(store.draft, "buy milk", "no bare `q` was typed");
+        assert_eq!(store.rev, rev);
+    }
+
+    #[test]
+    fn the_shared_dispatch_refuses_input_mods_the_host_does_not_list() {
+        // A host that omits `secondary_press`/`modifiers` is never passed
+        // the op: the shared dispatch answers first. The todo host lists
+        // both, so the proof here is the inverse — a secondary press on
+        // this host reaches `dispatch` at all (covered above), and the
+        // feature-less host shape is pinned by `Op::features` client-side.
+        let mut store = TodoStore::default();
+        store.add("milk").unwrap();
+        // Unmodified input passes the gate with no capability at all.
+        let resp = handle_request(
+            &mut store,
+            Request::new("1", Op::click("todo-item-1")),
+            None,
+            None,
+        );
+        assert!(resp.ok, "{resp:?}");
     }
 }

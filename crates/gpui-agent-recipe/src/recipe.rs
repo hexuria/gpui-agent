@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use gpui_agent::protocol::{AssertSpec, DeliveryMode, Op, PointOffset};
+use gpui_agent::protocol::{AssertSpec, DeliveryMode, KeyModifier, Op, PointOffset, PressButton};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -2086,6 +2086,8 @@ fn parse_wants_step(mut tokens: Vec<String>, id: String) -> Result<RecipeStep, S
     });
     let fingerprint = take_fingerprint(&mut tokens)?;
     let key_delay_ms = take_key_delay(&mut tokens)?;
+    let modifiers = take_modifiers(&mut tokens)?;
+    let button = take_button(&mut tokens)?;
     let tokens = &tokens;
     if tokens.is_empty() {
         return Err("missing op".into());
@@ -2110,6 +2112,7 @@ fn parse_wants_step(mut tokens: Vec<String>, id: String) -> Result<RecipeStep, S
                 target,
                 delivery,
                 expect_fingerprint: None,
+                modifiers: Vec::new(),
             }
         }
         "type" => {
@@ -2176,6 +2179,7 @@ fn parse_wants_step(mut tokens: Vec<String>, id: String) -> Result<RecipeStep, S
                 key: rest[1].clone(),
                 delivery,
                 expect_fingerprint: None,
+                modifiers: Vec::new(),
             }
         }
         "scroll" => {
@@ -2227,6 +2231,7 @@ fn parse_wants_step(mut tokens: Vec<String>, id: String) -> Result<RecipeStep, S
         }
         None => op,
     };
+    let op = apply_input_modifiers(op, modifiers, button)?;
     if key_delay_ms.is_some() && !matches!(op, Op::Type { .. }) {
         return Err("--key-delay-ms applies to type".into());
     }
@@ -2259,6 +2264,141 @@ fn take_key_delay(tokens: &mut Vec<String>) -> Result<Option<u64>, String> {
         return Err("--key-delay-ms given twice".into());
     }
     Ok(Some(delay))
+}
+
+/// Removes every `--mod <modifier>` pair from `tokens`, in order. The
+/// list is the chord's modifiers one flag at a time — `key --mod ctrl
+/// --mod shift` — and a repeat is the writing mistake the wire format
+/// refuses too, so it is refused here with the same wording shape.
+fn take_modifiers(tokens: &mut Vec<String>) -> Result<Vec<KeyModifier>, String> {
+    let mut out = Vec::new();
+    let mut rest = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "--mod" {
+            i += 1;
+            let raw = tokens
+                .get(i)
+                .ok_or_else(|| "--mod needs a modifier (ctrl, shift, alt or cmd)".to_string())?;
+            let modifier: KeyModifier = raw.parse()?;
+            if out.contains(&modifier) {
+                return Err(format!("--mod `{modifier}` given twice"));
+            }
+            out.push(modifier);
+        } else {
+            rest.push(tokens[i].clone());
+        }
+        i += 1;
+    }
+    *tokens = rest;
+    Ok(out)
+}
+
+/// Removes `--button <primary|secondary>` from `tokens`. Given twice is
+/// refused, as `--within` is: two answers to one question is a writing
+/// mistake, not input.
+fn take_button(tokens: &mut Vec<String>) -> Result<Option<PressButton>, String> {
+    let mut button = None;
+    let mut rest = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i] == "--button" {
+            i += 1;
+            let raw = tokens
+                .get(i)
+                .ok_or_else(|| "--button needs primary or secondary".to_string())?;
+            if button.is_some() {
+                return Err("--button given twice".into());
+            }
+            button = Some(raw.parse::<PressButton>()?);
+        } else {
+            rest.push(tokens[i].clone());
+        }
+        i += 1;
+    }
+    *tokens = rest;
+    Ok(button)
+}
+
+/// Applies the hoisted `--mod` / `--button` flags to the op they belong
+/// to. `press` takes both; `click` and `key` take `--mod` only — a
+/// semantic activation and a keystroke have no button — and `long_press`
+/// takes neither, because a held secondary press has no portable meaning
+/// across the platforms the protocol spans. Anything else naming the
+/// flags is told which ops they apply to, the `--fp` idiom.
+fn apply_input_modifiers(
+    op: Op,
+    modifiers: Vec<KeyModifier>,
+    button: Option<PressButton>,
+) -> Result<Op, String> {
+    if modifiers.is_empty() && button.is_none() {
+        return Ok(op);
+    }
+    match op {
+        Op::Press {
+            target,
+            x,
+            y,
+            within,
+            expect_fingerprint,
+            button: present,
+            modifiers: present_modifiers,
+        } => Ok(Op::Press {
+            target,
+            x,
+            y,
+            within,
+            expect_fingerprint,
+            button: button.unwrap_or(present),
+            modifiers: if modifiers.is_empty() {
+                present_modifiers
+            } else {
+                modifiers
+            },
+        }),
+        Op::Click {
+            target,
+            delivery,
+            expect_fingerprint,
+            modifiers: present_modifiers,
+        } if button.is_none() => Ok(Op::Click {
+            target,
+            delivery,
+            expect_fingerprint,
+            modifiers: if modifiers.is_empty() {
+                present_modifiers
+            } else {
+                modifiers
+            },
+        }),
+        Op::Key {
+            target,
+            key,
+            delivery,
+            expect_fingerprint,
+            modifiers: present_modifiers,
+        } if button.is_none() => Ok(Op::Key {
+            target,
+            key,
+            delivery,
+            expect_fingerprint,
+            modifiers: if modifiers.is_empty() {
+                present_modifiers
+            } else {
+                modifiers
+            },
+        }),
+        Op::LongPress { .. } => Err(if button.is_some() {
+            "--button applies to press; a long_press is primary-only".into()
+        } else {
+            "--mod does not apply to long_press; a held press is primary-only".into()
+        }),
+        _ => Err(if button.is_some() {
+            "--button applies to press".into()
+        } else {
+            "--mod applies to press, click and key".into()
+        }),
+    }
 }
 
 /// Removes `--fp <n>` (the target's expected fingerprint, from
@@ -2447,6 +2587,8 @@ fn parse_press_wants(tokens: &[String], long: bool) -> Result<Op, String> {
             y: None,
             within,
             expect_fingerprint: None,
+            button: PressButton::Primary,
+            modifiers: Vec::new(),
         })
     }
 }
@@ -3230,6 +3372,7 @@ assert todo-item-1 name=$title checked=false
                 target,
                 delivery,
                 expect_fingerprint: None,
+                modifiers: _,
             } => {
                 assert_eq!(target, "todo-add");
                 assert_eq!(*delivery, DeliveryMode::Virtual);
@@ -3436,6 +3579,132 @@ assert todo-item-1 name=$title checked=false
                 assert_eq!(*duration_ms, Some(700));
             }
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wants_button_and_mod_flags() {
+        use gpui_agent::protocol::KeyModifier;
+
+        let recipe = parse_wants(
+            "press todo-item-1 --button secondary\nkey todo-input a --mod ctrl\nclick todo-item-1 --mod ctrl --mod shift",
+            "p",
+        )
+        .unwrap();
+        match &recipe.steps[0].op {
+            Op::Press {
+                button, modifiers, ..
+            } => {
+                assert_eq!(*button, PressButton::Secondary);
+                assert_eq!(*modifiers, Vec::<KeyModifier>::new());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &recipe.steps[1].op {
+            Op::Key { key, modifiers, .. } => {
+                assert_eq!(key, "a");
+                assert_eq!(*modifiers, vec![KeyModifier::Ctrl]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &recipe.steps[2].op {
+            Op::Click { modifiers, .. } => {
+                assert_eq!(*modifiers, vec![KeyModifier::Ctrl, KeyModifier::Shift]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wants_mod_and_button_refuse_misuse() {
+        for (wants, expect) in [
+            // A repeat is the writing mistake the wire refuses too.
+            ("key todo-input a --mod ctrl --mod ctrl", "twice"),
+            (
+                "press todo-add --button primary --button secondary",
+                "twice",
+            ),
+            // The flags name their ops, the `--fp` idiom.
+            (
+                "type todo-input x --mod ctrl",
+                "--mod applies to press, click and key",
+            ),
+            (
+                "click todo-add --button secondary",
+                "--button applies to press",
+            ),
+            // long_press is primary-only, deliberately.
+            ("long_press todo-row --button secondary", "primary-only"),
+            ("long_press todo-row --mod ctrl", "long_press"),
+            // Unknown spellings and missing values.
+            ("press todo-add --button middle", "unknown button"),
+            ("key todo-input a --mod super", "unknown modifier"),
+            ("key todo-input a --mod", "--mod needs a modifier"),
+            ("press todo-add --button", "--button needs"),
+        ] {
+            let err = parse_wants(wants, "bad").unwrap_err().to_string();
+            assert!(err.contains(expect), "{wants}: {err}");
+        }
+        // A plain press parses with neither flag and both fields absent
+        // on the wire — the pre-feature bytes exactly.
+        let recipe = parse_wants("press todo-add", "p").unwrap();
+        let wire = serde_json::to_value(&recipe.steps[0].op).unwrap();
+        assert!(wire.get("button").is_none(), "{wire}");
+        assert!(wire.get("modifiers").is_none(), "{wire}");
+    }
+
+    #[test]
+    fn json_button_and_modifiers_parse_and_validate() {
+        let recipe = Recipe::from_json(
+            r#"{"name":"m","steps":[
+                {"id":"s1","op":"press","target":"todo-item-1","button":"secondary"},
+                {"id":"s2","op":"key","target":"todo-input","key":"a","modifiers":["ctrl"]},
+                {"id":"s3","op":"click","target":"todo-item-1","modifiers":["ctrl","shift"]}
+            ]}"#,
+        )
+        .unwrap();
+        validate_recipe(&recipe, &todo_registry()).unwrap();
+        match &recipe.steps[0].op {
+            Op::Press { button, .. } => assert_eq!(*button, PressButton::Secondary),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn json_button_and_modifiers_reject_bad_shapes() {
+        for (json, expect) in [
+            // Unknown spellings are the enum's own error.
+            (
+                r#"{"name":"m","steps":[{"id":"s","op":"press","target":"t","button":"middle"}]}"#,
+                "recipe json",
+            ),
+            (
+                r#"{"name":"m","steps":[{"id":"s","op":"key","target":"t","key":"a","modifiers":["super"]}]}"#,
+                "recipe json",
+            ),
+            // Repeats are refused.
+            (
+                r#"{"name":"m","steps":[{"id":"s","op":"key","target":"t","key":"a","modifiers":["ctrl","ctrl"]}]}"#,
+                "twice",
+            ),
+            // Explicit null is refused.
+            (
+                r#"{"name":"m","steps":[{"id":"s","op":"key","target":"t","key":"a","modifiers":null}]}"#,
+                "recipe json",
+            ),
+            // `button` on click is an unknown field for that op.
+            (
+                r#"{"name":"m","steps":[{"id":"s","op":"click","target":"t","button":"secondary"}]}"#,
+                "unknown field",
+            ),
+            // `modifiers` on type is an unknown field for that op.
+            (
+                r#"{"name":"m","steps":[{"id":"s","op":"type","target":"t","text":"x","modifiers":["ctrl"]}]}"#,
+                "unknown field",
+            ),
+        ] {
+            let err = Recipe::from_json(json).unwrap_err().to_string();
+            assert!(err.contains(expect), "{json}: {err}");
         }
     }
 

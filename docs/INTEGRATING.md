@@ -114,6 +114,29 @@ helper the sample stores use). It replaces "assert then click" races:
 the client proves it is acting on the exact node it last observed.
 Hosts that support it list `expect_fingerprint` in `hello.features`.
 
+### Input capabilities (`secondary_press`, `modifiers`)
+
+`press` may carry `button: "secondary"` and `press` / `click` / `key` may
+carry a `modifiers` list (`ctrl`, `shift`, `alt`, `cmd`). List a
+capability in `hello.features` **only** when your dispatch honours it:
+a client trusts the list absolutely and sends the input as written. The
+todo store is the reference implementation, and its rules are the honest
+ones:
+
+- implement the chord shapes that mean something in your app and refuse
+  the rest with an error that says nothing ran — never deliver the bare
+  input, which is exactly the wrong-input failure the capability exists
+  to prevent;
+- Control-click is the macOS secondary click, so a host on any platform
+  documents its own mapping or refuses;
+- `cmd` is the platform command/meta key — on another platform map it to
+  your own meta or do not list `modifiers` at all;
+- the shared dispatch refuses a capability you omit before your
+  `dispatch` runs, so an op you never implemented cannot reach the app.
+
+Virtual delivery carries no modifiers in this slice: refuse a modified
+virtual input rather than dropping the modifier.
+
 ### The invoke table
 
 Only the app knows its invokes. Declare each one **once**, in a table,

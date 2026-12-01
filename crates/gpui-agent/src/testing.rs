@@ -192,6 +192,8 @@ mod tests {
                 y: None,
                 within: None,
                 expect_fingerprint: Some(42),
+                button: crate::PressButton::Primary,
+                modifiers: Vec::new(),
             },
         ] {
             let err = client.gated(op).unwrap_err();

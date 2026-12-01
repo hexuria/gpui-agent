@@ -57,11 +57,11 @@ servers close on bad JSON the same way.
 | `hello` | | Protocol, app name, platform, ready, supported `deliveries`, `auth` (`required` \| `none`), `features` |
 | `snapshot` | optional `since`, `format`, `fingerprints` | Semantic UI tree; `since:<rev>` → diff or `unchanged` (see Revisions); `format:"compact"` → one line per visible node; `fingerprints:true` → `id → fingerprint` map |
 | `revision` | | Cheap probe — response `rev` is `AgentHost::revision()` without a tree rebuild |
-| `click` | `target`, optional `delivery`, optional `expect_fingerprint` | Activate a widget by stable id; fingerprint gate below |
+| `click` | `target`, optional `delivery`, optional `modifiers`, optional `expect_fingerprint` | Activate a widget by stable id; fingerprint gate below. `modifiers` is capability-gated (see Button and modifiers) |
 | `type` | `target`, `text`, optional `delivery`, optional placement (`at`/`before`/`after`/`nth`/`start`/`end`/`replace_all`), optional `expect_fingerprint` | Type into an editable widget (end by default) |
 | `replace` | `target`, `old`, `new`, optional `nth`, optional `delivery`, optional `expect_fingerprint` | Select one occurrence of `old`, then type `new` over it through the widget's edit path |
 | `set_value` | `target`, `value`, optional `expect_fingerprint` | Replace editable value (semantic only) |
-| `key` | `target`, `key`, optional `delivery`, optional `expect_fingerprint` | `Enter`, `Backspace`, `Left`, `Right`, `Home`, `End`, … (no modifiers; SECURITY I1) |
+| `key` | `target`, `key`, optional `delivery`, optional `modifiers`, optional `expect_fingerprint` | `Enter`, `Backspace`, `Left`, `Right`, `Home`, `End`, … `modifiers` is capability-gated (see Button and modifiers); virtual delivery stays modifierless (SECURITY I1) |
 | `keybinding` | `binding` (Action id), `scope` (`focused` \| `global`), optional `chord`, `confirm`, `activate` | Fire the GPUI **Action** the keymap would. Never OS HID. |
 | `keybindings` | | List `{id, chord, scope, dangerous}`. Alias `keybinding.list`. |
 | `assert` | `target`, optional `name`/`value`/`view`/`role`/`checked`/`exists`/`visible`/`in_viewport`/`state`/`states` | Check snapshot fields. `exists` is tree presence. `visible` is host-declared. `in_viewport` is geometry (see below). |
@@ -536,7 +536,7 @@ any it does not list with `unsupported_op: …` before the op reaches the app.
 
 | Op | Fields | Feature |
 |---|---|---|
-| `press` | `target` or `x`,`y`; optional `within` (`{x,y}` from target top-left), `expect_fingerprint` | `press`; `press_within` when `within` is present |
+| `press` | `target` or `x`,`y`; optional `within` (`{x,y}` from target top-left), `button`, `modifiers`, `expect_fingerprint` | `press`; `press_within` when `within` is present, `secondary_press` when `button` is `"secondary"`, `modifiers` when `modifiers` is non-empty |
 | `scroll` | `target` or `x`,`y`; `dx`,`dy` in logical points | `scroll` |
 | `hover` | `target` or `x`,`y` | `hover` |
 | `drag` | `from`,`to`, or `target` / `x`,`y` with `dx`,`dy` | `drag` |
@@ -561,11 +561,57 @@ press the centre, a client must not send `within` unless `hello.features`
 lists `press_within`. The existing `x`/`y` fields are target-independent and
 remain ignored when `target` is set.
 
+### Button and modifiers (0.5.0)
+
+`press` takes an optional `button` (`"primary"` default, `"secondary"`), and
+`press`, `click` and `key` take an optional `modifiers` list of the portable
+spellings `ctrl`, `shift`, `alt`, `cmd` (`cmd` is the platform command/meta
+key — macOS ⌘; a host on another platform maps it to its own meta or refuses
+the feature, never silently drops it). List order is insignificant and repeats
+are rejected on the wire: `["ctrl","ctrl"]` is a writing mistake, not input.
+An explicit `null` is rejected, as it is for `assert.states`; absent and `[]`
+both mean no modifiers.
+
+Both are **additive field capabilities** in the `within` pattern: absent or
+`"primary"` / empty is exactly the pre-feature input, so a pre-feature host
+that ignores the key still does what was asked. The non-default value is
+*different input* — a host that does not implement it would silently deliver
+the wrong press, click or key — so a client must not send:
+
+- `button: "secondary"` unless `hello.features` lists `secondary_press`;
+- a non-empty `modifiers` list unless it lists `modifiers`.
+
+One op can need several features at once (`press` with `within`, a secondary
+`button` and `modifiers` lists all three); client and host check every one.
+`modifiers` spans three ops, so it never implies any of them, and a field
+capability implies its op's base feature the way `press_within` implies
+`press`. `click` stays button-less — it is a semantic activation, not a
+platform press, and the secondary-press intent on a semantic host is
+`press` with `button: "secondary"` — and `long_press` is primary-only: a
+held secondary press has no portable meaning across the platforms the
+protocol spans, so it was deliberately left out of this slice. `keybinding`
+fires app Actions, not arbitrary chords, and is unchanged.
+
+`delivery: virtual` carries no modifiers in this slice: the GPUI keystroke
+path delivers bare keystrokes and primary clicks only (SECURITY I1), so a
+host refuses a modified virtual input rather than drop the modifier.
+Synthesizing arbitrary chords (a `cmd-q` is one) is a security decision of
+its own and deliberately out of scope.
+
+The todo host is the reference implementation. It lists both features, maps
+a Control primary click/press to the secondary press (the macOS mapping),
+answers a secondary press on a todo item with the menu its actions would
+fill as JSON plus an event-ring entry, and implements the select-all chord
+(`ctrl+a` / `cmd+a`) on the draft input — the chord a recipe needs to retype
+a field honestly. Every other chord is refused, never delivered bare.
+
 Hosts built against gpui-agent 0.1 (the nsh adapter) exposed `press`,
 `scroll`, `hover`, `drag` and `viewport` as `invoke` names. `AgentClient::gated`
 sends that spelling to such a host (one that lists neither the feature nor
-`screenshot_inline`), so a new client still drives them. A current host that
-omits a feature is never sent the op.
+`screenshot_inline`), so a new client still drives them. A guarded press and
+a press or key with a secondary button or modifiers are refused instead —
+the 0.1 spelling cannot express them. A current host that omits a feature
+is never sent the op.
 
 `hello` also carries optional `framework` (`gpui`, `nsh`) and `device`
 (`model`, `form_factor`, `scale`, `width`, `height`, `orientation`,
