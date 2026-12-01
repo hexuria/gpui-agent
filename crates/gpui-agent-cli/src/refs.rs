@@ -74,7 +74,8 @@ pub(crate) fn has_ref(arg: &str) -> bool {
 
 /// A node earns a line when it says something or can be acted on; bare
 /// layout containers only pass their children up. Where the host gives
-/// geometry (`sized`), a node without any is not on screen. A node whose
+/// geometry (`sized`), a node without any is not on screen, except system
+/// UI whose floating bounds the platform cannot expose. A node whose
 /// children an outline cut is always listed, so its ref can be the next
 /// `--root`.
 #[expect(
@@ -83,11 +84,10 @@ pub(crate) fn has_ref(arg: &str) -> bool {
 )]
 fn listed(node: &OutlineNode, sized: bool) -> bool {
     let shown = &node.node;
+    let meaningful = shown.role != "generic" || !shown.name.is_empty() || shown.value.is_some();
+    let system = shown.states.iter().any(|state| state == "system");
     shown.visible
-        && (node.children_count.is_some()
-            || shown.states.iter().any(|state| state == "system")
-            || ((!sized || has_size(shown))
-                && (shown.role != "generic" || !shown.name.is_empty() || shown.value.is_some())))
+        && (node.children_count.is_some() || (meaningful && (system || !sized || has_size(shown))))
 }
 
 fn has_size(node: &UiNode) -> bool {
